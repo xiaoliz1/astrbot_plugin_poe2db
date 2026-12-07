@@ -9,8 +9,13 @@ def filter_mcp_tool_set(tool_manager, server_name: str = "poe2-mcp"):
     filtered = type(full_tool_set)()
     expected_server = server_name.casefold()
 
-    for tool in getattr(full_tool_set, "tools", []):
-        wrapped = getattr(tool, "_wrapped", tool)
+    for tool in getattr(full_tool_set, "tools", None) or ():
+        wrapped = tool
+        for _ in range(10):
+            inner = getattr(wrapped, "_wrapped", None)
+            if inner is None or inner is wrapped:
+                break
+            wrapped = inner
         owner = getattr(wrapped, "mcp_server_name", "")
         if not isinstance(owner, str) or owner.casefold() != expected_server:
             continue
@@ -25,7 +30,7 @@ def exclude_tool_set_suffixes(tool_set, suffixes: tuple[str, ...]):
     """Copy a tool set without tools whose names end in any given suffix."""
     excluded = tuple(suffix.casefold() for suffix in suffixes)
     filtered = type(tool_set)()
-    for tool in getattr(tool_set, "tools", []):
+    for tool in getattr(tool_set, "tools", None) or ():
         name = getattr(tool, "name", "")
         if isinstance(name, str) and any(name.casefold().endswith(suffix) for suffix in excluded):
             continue

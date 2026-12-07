@@ -130,6 +130,8 @@ def parse_national_divine_summary(
             if not isinstance(english_name, str) or not english_name or not isinstance(name, str) or not name:
                 continue
             sort_key = currency_key(english_name)
+            if not sort_key:
+                continue
             buy = _finite_number(item.get("buy_avg"))
             sell = _finite_number(item.get("sell_avg"))
             if buy is None or sell is None or (buy <= 0 and sell <= 0):
@@ -143,18 +145,26 @@ def parse_national_divine_summary(
                 sell_change_percent=_finite_number(item.get("sell_avg_ratio")),
                 unit_label="神圣石",
                 sort_key=sort_key,
+                english_key=sort_key,
                 category=category_label[:60],
                 icon_url=safe_currency_icon_url(item.get("item_icon")),
             )
             previous = rows_by_key.get(sort_key)
-            if previous is None or row.value > previous.value:
+            row_metric = row.value if row.value > 0 else (row.sell_value or 0.0)
+            prev_metric = (
+                previous.value if previous.value > 0 else (previous.sell_value or 0.0)
+            ) if previous is not None else -1.0
+            if previous is None or row_metric > prev_metric:
                 rows_by_key[sort_key] = row
             timestamp = item.get("latest_datetime")
             if isinstance(timestamp, str) and timestamp:
                 timestamps.append(timestamp[:40])
 
     rows = tuple(
-        sorted(rows_by_key.values(), key=lambda row: (-row.value, row.name))
+        sorted(
+            rows_by_key.values(),
+            key=lambda row: (-(row.value if row.value > 0 else (row.sell_value or 0.0)), row.name),
+        )
     )
     if not rows:
         raise EconomyError("国服物价中没有以神圣石直接计价的物品")
@@ -187,23 +197,41 @@ def parse_national_chinese_names(payload: object) -> dict[str, str]:
                 continue
             if not isinstance(chinese_name, str) or not chinese_name:
                 continue
-            names[currency_key(english_name)] = chinese_name[:90]
+            key = currency_key(english_name)
+            if key:
+                names[key] = chinese_name[:90]
     return names
 
 
 def sort_national_snapshot(
     snapshot: CurrencySnapshot, international_rows: Sequence[CurrencyRow]
 ) -> CurrencySnapshot:
-    """Order shared national currencies by poe.ninja's live ranking."""
+    """Order shared national currencies by international live ranking."""
     rank: dict[str, int] = {}
+    name_rank: dict[str, int] = {}
     for index, row in enumerate(international_rows):
         if row.sort_key:
             rank.setdefault(row.sort_key, index)
+        if row.english_key:
+            rank.setdefault(row.english_key, index)
+        if row.name:
+            name_rank.setdefault(row.name.casefold(), index)
+    fallback = len(international_rows)
+
+    def _row_rank(row: CurrencyRow) -> int:
+        if row.sort_key and row.sort_key in rank:
+            return rank[row.sort_key]
+        if row.english_key and row.english_key in rank:
+            return rank[row.english_key]
+        if row.name and row.name.casefold() in name_rank:
+            return name_rank[row.name.casefold()]
+        return fallback
+
     rows = tuple(
         row
         for _, row in sorted(
             enumerate(snapshot.rows),
-            key=lambda pair: (rank.get(pair[1].sort_key, len(rank)), pair[0]),
+            key=lambda pair: (_row_rank(pair[1]), pair[0]),
         )
     )
     return replace(snapshot, rows=rows)
@@ -271,8 +299,7 @@ class PoECurrencyClient:
     def _download_sync(self) -> CurrencySnapshot:
         return parse_national_summary(self._download_payload_sync())
 
-    async def current_divine_snapshot(
-    ) -> CurrencySnapshot:
+    async def current_divine_snapshot(self) -> CurrencySnapshot:
         """Fetch current national market data, keeping only Divine-denominated rows."""
         payload = await asyncio.to_thread(self._download_payload_sync)
         return parse_national_divine_summary(payload)

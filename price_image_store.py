@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import re
 import shutil
+import threading
 import uuid
 from pathlib import Path
 
@@ -30,7 +32,31 @@ class PriceImageStore:
         self.manifest_path = self.directory / "latest.json"
         self.images: dict[str, str] = {}
         self.updated_at: dict[str, str] = {}
+        self._pin_lock = threading.Lock()
+        self._pinned_names: dict[str, int] = {}
         self._load_manifest()
+
+    @contextmanager
+    def pin(self, *paths: str | Path | None):
+        """Prevent in-flight image files from being unlinked by concurrent refreshes."""
+        names = [Path(path).name for path in paths if path]
+        with self._pin_lock:
+            for name in names:
+                self._pinned_names[name] = self._pinned_names.get(name, 0) + 1
+        try:
+            yield
+        finally:
+            should_prune = False
+            with self._pin_lock:
+                for name in names:
+                    remaining = self._pinned_names.get(name, 0) - 1
+                    if remaining <= 0:
+                        self._pinned_names.pop(name, None)
+                        should_prune = True
+                    else:
+                        self._pinned_names[name] = remaining
+            if should_prune:
+                self._remove_obsolete_images()
 
     def save_replacement(
         self,
@@ -145,11 +171,13 @@ class PriceImageStore:
 
     def _remove_obsolete_images(self) -> None:
         active_names = {Path(path).name for path in self.images.values()}
+        with self._pin_lock:
+            protected_names = active_names | set(self._pinned_names)
         for path in self.directory.iterdir():
             if (
                 path.is_file()
                 and _IMAGE_NAME.fullmatch(path.name)
-                and path.name not in active_names
+                and path.name not in protected_names
             ):
                 try:
                     path.unlink(missing_ok=True)

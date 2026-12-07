@@ -160,6 +160,8 @@ def format_search_results(query: str, sources: list[Source], limit: int) -> str:
     for index, source in enumerate(sources[:limit], 1):
         summary = re.sub(r"\s+", " ", source.text).strip()
         if len(summary) > 320:
-            summary = summary[:320].rsplit(" ", 1)[0].rstrip() + "…"
+            cut = summary[:320]
+            space_pos = cut.rfind(" ")
+            summary = (cut[:space_pos] if space_pos >= 256 else cut).rstrip() + "…"
         entries.append(f"{index}. {source.title}\n{summary}\n{source.url}")
     return f"“{query}”的词条搜索结果：\n\n" + "\n\n".join(entries)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import json
 import re
 import time
@@ -85,7 +86,7 @@ class WikiClient:
     def __init__(self, timeout_seconds: int = 15, cache_seconds: int = 900):
         self.timeout_seconds = timeout_seconds
         self.cache_seconds = cache_seconds
-        self._cache: dict[str, tuple[float, Any]] = {}
+        self._cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         self._semaphore = asyncio.Semaphore(4)
 
     @staticmethod
@@ -147,22 +148,33 @@ class WikiClient:
 
     async def _fetch(self, url: str, kind: str) -> Any:
         cached = self._cache.get(url)
-        if cached and cached[0] > time.monotonic():
+        now = time.monotonic()
+        cached = self._cache.get(url)
+        if cached and cached[0] > now:
+            self._cache.move_to_end(url)
             return cached[1]
         async with self._semaphore:
+            now = time.monotonic()
             cached = self._cache.get(url)
-            if cached and cached[0] > time.monotonic():
+            if cached and cached[0] > now:
+                self._cache.move_to_end(url)
                 return cached[1]
             value = await asyncio.to_thread(self._download_sync, url, kind)
             if self.cache_seconds > 0:
-                self._cache[url] = (time.monotonic() + self.cache_seconds, value)
+                now = time.monotonic()
+                self._cache[url] = (now + self.cache_seconds, value)
+                self._cache.move_to_end(url)
                 if len(self._cache) > 32:
-                    self._cache.pop(next(iter(self._cache)))
+                    expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
+                    for k in expired:
+                        self._cache.pop(k, None)
+                    while len(self._cache) > 32:
+                        self._cache.popitem(last=False)
             return value
 
     async def _wiki_api(self, params: dict[str, object]) -> dict[str, Any]:
         last_error: WikiSourceError | None = None
-        for base in WIKI_API_URLS:
+        for index, base in enumerate(WIKI_API_URLS):
             try:
                 result = await self._fetch(base + "?" + urlencode(params), "json")
                 if isinstance(result, dict):
@@ -172,6 +184,9 @@ class WikiClient:
                 raise WikiSourceError("Wiki API 返回的数据格式不正确")
             except WikiSourceError as exc:
                 last_error = exc
+                # Only try the secondary MediaWiki API path on HTTP 404.
+                if index == 0 and "HTTP 404" not in str(exc):
+                    break
         raise last_error or WikiSourceError("Wiki API 暂时无法读取")
 
     @staticmethod
@@ -202,6 +217,7 @@ class WikiClient:
         used: set[str] = set()
         queried = 0
         errors = 0
+        consecutive_errors = 0
         for name in names[:18]:
             if not re.search(r"[A-Za-z]", name):
                 continue
@@ -217,11 +233,17 @@ class WikiClient:
                         "srlimit": 5,
                     }
                 )
+                consecutive_errors = 0
             except WikiSourceError:
                 errors += 1
+                consecutive_errors += 1
+                if consecutive_errors >= 2:
+                    break
                 continue
             queried += 1
-            hits = (search.get("query") or {}).get("search") or []
+            query_obj = search.get("query")
+            raw_hits = query_obj.get("search") if isinstance(query_obj, dict) else None
+            hits = [hit for hit in raw_hits if isinstance(hit, dict)] if isinstance(raw_hits, list) else []
             wanted = _normalize_name(name)
             exact = [hit for hit in hits if _normalize_name(str(hit.get("title", ""))) == wanted]
             candidates = exact or [
@@ -235,7 +257,8 @@ class WikiClient:
                     continue
                 page_url = WIKI_PAGE_BASE + quote(title.replace(" ", "_"), safe="()")
                 try:
-                    text = self._wiki_page_text(await self._fetch(page_url, "html"), max_chars)
+                    page_html = await self._fetch(page_url, "html")
+                    text = await asyncio.to_thread(self._wiki_page_text, page_html, max_chars)
                 except WikiSourceError:
                     text = ""
                 if not text:
@@ -251,8 +274,10 @@ class WikiClient:
                                 "exchars": 1200,
                             }
                         )
-                        pages = (details.get("query") or {}).get("pages") or []
-                        text = _short_text(pages[0].get("extract"), max_chars) if pages else ""
+                        det_query = details.get("query")
+                        pages = det_query.get("pages") if isinstance(det_query, dict) else None
+                        first_page = pages[0] if isinstance(pages, list) and pages and isinstance(pages[0], dict) else None
+                        text = _short_text(first_page.get("extract"), max_chars) if first_page else ""
                     except WikiSourceError:
                         continue
                 if text:

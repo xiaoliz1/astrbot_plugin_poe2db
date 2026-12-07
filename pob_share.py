@@ -5,13 +5,41 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from collections import OrderedDict
 import hashlib
 import json
 import re
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+_DEFAULT_URLOPEN = urlopen
+_MAX_CACHE_ENTRIES = 1000
+
+
+def _is_poe2db_pob_https_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except (AttributeError, ValueError):
+        return False
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == "poe2db.tw"
+        and port in (None, 443)
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+class _AllowedPobShareRedirects(HTTPRedirectHandler):
+    """Block redirects off poe2db.tw HTTPS when posting PoB codes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_poe2db_pob_https_url(newurl):
+            raise PobShareError("Poe2DB 分享接口跳转到了不受支持的站点。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 POE2DB_POB_IMPORT_URL = "https://poe2db.tw/cn/pob"
@@ -87,7 +115,7 @@ def compact_import_pob_result(text: str) -> str:
     if json_start < 0:
         return text
     try:
-        payload = json.loads(text[json_start:])
+        payload, json_end = json.JSONDecoder().raw_decode(text, json_start)
     except json.JSONDecodeError:
         return text
     if not isinstance(payload, dict):
@@ -99,9 +127,11 @@ def compact_import_pob_result(text: str) -> str:
             if isinstance(item, dict):
                 item.pop("raw_text", None)
                 item.pop("full_text", None)
-    return text[:json_start].rstrip() + "\n" + json.dumps(
-        payload, ensure_ascii=False, separators=(",", ":")
-    )
+    prefix = text[:json_start].rstrip()
+    suffix = text[json_end:].strip()
+    compacted = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    parts = [part for part in (prefix, compacted, suffix) if part]
+    return "\n".join(parts)
 
 
 def _valid_pob_code(value: str) -> bool:
@@ -152,7 +182,13 @@ async def fetch_pob_code_from_tool(
     call = getattr(tool, "call", None)
     if call is None:
         raise PobShareError("AstrBot 的 get_pob_code 工具不可调用。")
-    result = await call(runtime_context, account=account, character=character)
+    try:
+        result = await asyncio.wait_for(
+            call(runtime_context, account=account, character=character),
+            timeout=max(5, int(timeout_seconds)),
+        )
+    except asyncio.TimeoutError as exc:
+        raise PobShareError("poe2-mcp 获取 PoB 导出码超时。") from exc
     return extract_pob_code(result)
 
 
@@ -178,7 +214,12 @@ async def import_pob_from_tool(
         tool_call_timeout=timeout_seconds,
     )
     try:
-        result = await call(runtime_context, pob_code=compact_code)
+        result = await asyncio.wait_for(
+            call(runtime_context, pob_code=compact_code),
+            timeout=max(5, int(timeout_seconds)),
+        )
+    except asyncio.TimeoutError as exc:
+        raise PobShareError("poe2-mcp 导入 PoB2 超时。") from exc
     except Exception as exc:
         raise PobShareError(f"poe2-mcp 导入 PoB2 失败：{exc}") from exc
 
@@ -221,7 +262,10 @@ def _share_id_from_response(response_text: str) -> str:
             continue
         value = candidate.strip().strip('"\'')
         if value.startswith("http://") or value.startswith("https://"):
-            parsed = urlsplit(value)
+            try:
+                parsed = urlsplit(value)
+            except ValueError:
+                continue
             if parsed.scheme != "https" or parsed.hostname != "poe2db.tw":
                 continue
             segments = [segment for segment in parsed.path.split("/") if segment]
@@ -243,30 +287,34 @@ class Poe2DBPobClient:
         self._cache = self._load_cache()
         self._lock = asyncio.Lock()
 
-    def _load_cache(self) -> dict[str, str]:
+    def _load_cache(self) -> OrderedDict[str, str]:
         if not self._cache_path or not self._cache_path.is_file():
-            return {}
+            return OrderedDict()
         try:
             payload = json.loads(self._cache_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return {}
+            return OrderedDict()
         if not isinstance(payload, dict):
-            return {}
-        return {
-            key: value
+            return OrderedDict()
+        loaded = OrderedDict(
+            (key, value)
             for key, value in payload.items()
             if isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key)
             and isinstance(value, str) and _SHARE_ID_RE.fullmatch(value)
-        }
+        )
+        while len(loaded) > _MAX_CACHE_ENTRIES:
+            loaded.popitem(last=False)
+        return loaded
 
-    def _save_cache(self) -> None:
+    def _save_cache(self, snapshot: dict[str, str] | None = None) -> None:
         if not self._cache_path:
             return
+        data = snapshot if snapshot is not None else dict(self._cache)
         try:
             self._cache_path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self._cache_path.with_suffix(".tmp")
             temporary.write_text(
-                json.dumps(self._cache, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(data, ensure_ascii=False, separators=(",", ":")),
                 encoding="utf-8",
             )
             temporary.replace(self._cache_path)
@@ -281,7 +329,7 @@ class Poe2DBPobClient:
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
                 "User-Agent": (
-                    "astrbot_plugin_poe2db/1.22.1 "
+                    "astrbot_plugin_poe2db/1.22.19 "
                     "(https://github.com/xiaoliz1/astrbot_plugin_poe2db; "
                     "contact: https://github.com/xiaoliz1/astrbot_plugin_poe2db/issues)"
                 ),
@@ -289,13 +337,24 @@ class Poe2DBPobClient:
             method="POST",
         )
         try:
-            with urlopen(request, timeout=self.timeout_seconds) as response:
+            if urlopen is not _DEFAULT_URLOPEN:
+                response_cm = urlopen(request, timeout=self.timeout_seconds)
+            else:
+                opener = build_opener(_AllowedPobShareRedirects())
+                response_cm = opener.open(request, timeout=self.timeout_seconds)
+            with response_cm as response:
+                if hasattr(response, "geturl") and not _is_poe2db_pob_https_url(
+                    response.geturl()
+                ):
+                    raise PobShareError("Poe2DB 分享接口跳转到了不受支持的站点。")
                 if response.status != 200:
                     raise PobShareError(f"Poe2DB 分享接口返回 HTTP {response.status}。")
                 return response.read(100_000).decode("utf-8", errors="replace")
+        except PobShareError:
+            raise
         except HTTPError as exc:
             raise PobShareError(f"Poe2DB 分享接口返回 HTTP {exc.code}。") from exc
-        except URLError as exc:
+        except (URLError, TimeoutError, OSError) as exc:
             raise PobShareError("无法连接 Poe2DB 分享接口。") from exc
 
     async def create_share_url(self, code: str) -> str:
@@ -305,9 +364,14 @@ class Poe2DBPobClient:
         digest = hashlib.sha256(compact.encode("ascii")).hexdigest()
         async with self._lock:
             share_id = self._cache.get(digest)
-            if not share_id:
+            if share_id:
+                self._cache.move_to_end(digest)
+            else:
                 response_text = await asyncio.to_thread(self._post_code, compact)
                 share_id = _share_id_from_response(response_text)
                 self._cache[digest] = share_id
-                self._save_cache()
+                self._cache.move_to_end(digest)
+                while len(self._cache) > _MAX_CACHE_ENTRIES:
+                    self._cache.popitem(last=False)
+                await asyncio.to_thread(self._save_cache, dict(self._cache))
         return POE2DB_POB_URL_PREFIX + share_id

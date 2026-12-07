@@ -36,13 +36,13 @@
     "default": false
   },
   "poe2_launch_date": {
-    "type": "text",
+    "type": "string",
     "description": "PoE2 官方开服日期",
     "hint": "使用 YYYY-MM-DD。当前预填 GGG 公告的 2026-12-11（PST）；后续日期变更时请按官方公告更新。",
     "default": "2026-12-11"
   },
   "poe2_launch_time": {
-    "type": "text",
+    "type": "string",
     "description": "PoE2 官方开服时间",
     "hint": "官方公布具体时刻后填写 24 小时制 HH:MM；当前公告只有日期，留空即可。留空时倒计时到该日期开始，提醒文案不会声称服务器已开放。",
     "default": ""
@@ -55,7 +55,7 @@
     "slider": {"min": -12, "max": 14, "step": 0.5}
   },
   "poe2_launch_source_url": {
-    "type": "text",
+    "type": "string",
     "description": "开服时间官方公告链接",
     "hint": "倒计时和群提醒会附上此链接。",
     "default": "https://www.pathofexile.com/forum/view-thread/4012710"

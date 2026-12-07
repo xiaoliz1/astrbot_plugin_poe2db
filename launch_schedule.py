@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import uuid
 from dataclasses import dataclass
@@ -157,7 +158,8 @@ def format_launch_reminder(schedule: Poe2LaunchSchedule) -> str:
 
 
 def _format_duration(duration: timedelta) -> str:
-    seconds = max(0, int(duration.total_seconds()))
+    total = duration.total_seconds()
+    seconds = max(1, math.ceil(total)) if total > 0 else 0
     days, seconds = divmod(seconds, 24 * 60 * 60)
     hours, seconds = divmod(seconds, 60 * 60)
     minutes, seconds = divmod(seconds, 60)

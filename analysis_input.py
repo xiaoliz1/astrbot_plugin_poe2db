@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 
 AnalysisInputKind = Literal["character", "poe_ninja", "poe_ninja_pob", "wegame"]
@@ -56,9 +56,12 @@ def classify_analysis_input(value: str) -> AnalysisInput:
             and path_parts[:2] == ["poe2", "pob"]
             and _PoeNinjaPobId.fullmatch(path_parts[2])
         ):
+            normalized = urlunsplit(
+                (parts.scheme, parts.netloc, parts.path.rstrip("/"), parts.query, parts.fragment)
+            )
             return AnalysisInput(
                 kind="poe_ninja_pob",
-                value=parts.geturl(),
+                value=normalized,
                 pob_id=path_parts[2],
             )
         if (
@@ -72,6 +75,7 @@ def classify_analysis_input(value: str) -> AnalysisInput:
         decoded_account, character_name = unquote(account), unquote(encoded_name)
         if any(
             not segment
+            or segment in {".", ".."}
             or len(segment) > 200
             or any(ord(char) < 32 for char in segment)
             or "/" in segment
@@ -79,9 +83,12 @@ def classify_analysis_input(value: str) -> AnalysisInput:
             for segment in (decoded_account, character_name)
         ):
             raise ValueError("poe.ninja 详情链接中的账号或角色名无效。")
+        normalized = urlunsplit(
+            (parts.scheme, parts.netloc, parts.path.rstrip("/"), parts.query, parts.fragment)
+        )
         return AnalysisInput(
             kind="poe_ninja",
-            value=parts.geturl(),
+            value=normalized,
             character_name=character_name,
             league_slug=path_parts[2],
         )

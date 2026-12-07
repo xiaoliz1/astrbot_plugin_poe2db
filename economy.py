@@ -9,6 +9,7 @@ import math
 import re
 import time
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -69,6 +70,7 @@ class CurrencyRow:
     sort_key: str = ""
     category: str = ""
     icon_url: str | None = None
+    english_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -222,21 +224,28 @@ def _chinese_unique_item_mods(
     return tuple(mods)
 
 
+def _read_builtin_fallback_rows(path: Path | None = None) -> list[dict[str, Any]]:
+    source_path = path or Path(__file__).with_name("item_name_fallback.json")
+    try:
+        payload = json.loads(source_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    rows = payload.get("items") if isinstance(payload, dict) else None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
 def _load_builtin_item_name_fallback(
     path: Path | None = None,
+    rows: list[dict[str, Any]] | None = None,
 ) -> tuple[
     dict[str, str],
     dict[str, tuple[str, ...]],
     dict[str, tuple[str, ...]],
 ]:
     """Load localized aliases and Poe2Scout search labels shipped with the plugin."""
-    source_path = path or Path(__file__).with_name("item_name_fallback.json")
-    try:
-        payload = json.loads(source_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}, {}, {}
-    rows = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
+    if rows is None:
+        rows = _read_builtin_fallback_rows(path)
+    if not rows:
         return {}, {}, {}
 
     english_candidates: dict[str, set[str]] = {}
@@ -298,24 +307,23 @@ def _load_builtin_item_name_fallback(
     return english_to_chinese, chinese_to_english, english_to_search
 
 
+_BUILTIN_FALLBACK_ROWS = _read_builtin_fallback_rows()
+
 (
     SCOUT_ITEM_NAME_EN_TO_ZH,
     SCOUT_ITEM_NAME_ZH_TO_EN,
     SCOUT_ITEM_NAME_EN_TO_SEARCH,
-) = _load_builtin_item_name_fallback()
+) = _load_builtin_item_name_fallback(rows=_BUILTIN_FALLBACK_ROWS)
 
 
 def _load_builtin_item_traditional_names(
     path: Path | None = None,
+    rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Load unambiguous English-to-Traditional Chinese names from the bundle."""
-    source_path = path or Path(__file__).with_name("item_name_fallback.json")
-    try:
-        payload = json.loads(source_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    rows = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
+    if rows is None:
+        rows = _read_builtin_fallback_rows(path)
+    if not rows:
         return {}
 
     candidates: dict[str, set[str]] = {}
@@ -341,7 +349,9 @@ def _load_builtin_item_traditional_names(
     }
 
 
-SCOUT_ITEM_NAME_EN_TO_TW = _load_builtin_item_traditional_names()
+SCOUT_ITEM_NAME_EN_TO_TW = _load_builtin_item_traditional_names(
+    rows=_BUILTIN_FALLBACK_ROWS
+)
 
 
 def scout_item_english_names(chinese_name: str) -> tuple[str, ...]:
@@ -363,15 +373,12 @@ def scout_item_traditional_name(english_name: str) -> str | None:
 
 def _load_builtin_item_references(
     path: Path | None = None,
+    rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Load unambiguous Poe2DB Simplified Chinese pages by English item name."""
-    source_path = path or Path(__file__).with_name("item_name_fallback.json")
-    try:
-        payload = json.loads(source_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    rows = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
+    if rows is None:
+        rows = _read_builtin_fallback_rows(path)
+    if not rows:
         return {}
 
     candidates: dict[str, set[tuple[str, str]]] = {}
@@ -411,7 +418,8 @@ def _load_builtin_item_references(
     }
 
 
-SCOUT_ITEM_REFERENCES = _load_builtin_item_references()
+SCOUT_ITEM_REFERENCES = _load_builtin_item_references(rows=_BUILTIN_FALLBACK_ROWS)
+del _BUILTIN_FALLBACK_ROWS
 
 
 def scout_item_reference(english_name: str) -> tuple[str, str] | None:
@@ -487,7 +495,7 @@ def _parse_unique_item(item: object) -> UniqueItemPrice | None:
     logs = item.get("PriceLogs")
     history: list[tuple[float | None, int, float]] = []
     if isinstance(logs, list):
-        for index, log in enumerate(logs[:7]):
+        for index, log in enumerate(logs):
             if not isinstance(log, dict):
                 continue
             price = _finite_number(log.get("Price"))
@@ -496,9 +504,10 @@ def _parse_unique_item(item: object) -> UniqueItemPrice | None:
             history.append((_parse_timestamp(log.get("Time")), index, price))
     if history and all(timestamp is not None for timestamp, _, _ in history):
         history.sort(key=lambda entry: entry[0])
+        history = history[-7:]
     else:
         # Poe2Scout returns its latest price log first when timestamps are absent.
-        history.reverse()
+        history = list(reversed(history[:7]))
     base_type = item.get("Type")
     if not isinstance(base_type, str) or not base_type.strip():
         base_type = metadata.get("base_type")
@@ -676,7 +685,8 @@ class _AllowedRedirects(HTTPRedirectHandler):
 class Poe2ScoutEconomyClient:
     def __init__(self, timeout_seconds: int = 15):
         self.timeout_seconds = timeout_seconds
-        self._cache: dict[str, tuple[float, Any]] = {}
+        self._cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+        self._semaphore = asyncio.Semaphore(4)
         self._lock = asyncio.Lock()
 
     @staticmethod
@@ -801,7 +811,7 @@ class Poe2ScoutEconomyClient:
 
         exact: dict[tuple[str, str | None, str], UniqueItemPrice] = {}
         for search_term in search_terms[:3]:
-            for category in valid_categories:
+            async def _fetch_unique_category(category: str, term: str = search_term) -> Any:
                 params = urlencode(
                     {
                         "category": category,
@@ -810,20 +820,31 @@ class Poe2ScoutEconomyClient:
                         "dataPoints": 7,
                         "frequencyHours": 24,
                         "referenceCurrency": "divine",
-                        "search": search_term,
+                        "search": term,
                     }
                 )
                 url = (
                     f"{SCOUT_API_BASE}/poe2/Leagues/{league_path}"
                     f"/Uniques/ByCategory?{params}"
                 )
-                payload = await self._get_json(
+                return await self._get_json(
                     url, UNIQUE_ITEM_PRICE_CACHE_SECONDS, force_refresh
                 )
+
+            payloads = await asyncio.gather(
+                *(_fetch_unique_category(cat) for cat in valid_categories),
+                return_exceptions=True,
+            )
+            cat_errors = 0
+            target = currency_key(search_term)
+            for payload in payloads:
+                if isinstance(payload, Exception):
+                    cat_errors += 1
+                    continue
                 raw_items = payload.get("Items") if isinstance(payload, dict) else None
                 if not isinstance(raw_items, list):
-                    raise EconomyError("Poe2Scout 传奇物品数据格式不正确")
-                target = currency_key(search_term)
+                    cat_errors += 1
+                    continue
                 for raw_item in raw_items:
                     parsed = _parse_unique_item(raw_item)
                     if parsed is None:
@@ -834,6 +855,10 @@ class Poe2ScoutEconomyClient:
                     }:
                         continue
                     exact[(parsed.name.casefold(), parsed.base_type, parsed.text.casefold())] = parsed
+            if exact:
+                break
+            if cat_errors == len(valid_categories):
+                raise EconomyError("Poe2Scout 传奇物品接口暂时无法读取")
 
         if not exact:
             fallback_item = _builtin_unique_item_price(query)
@@ -857,6 +882,9 @@ class Poe2ScoutEconomyClient:
                     data = response.read(MAX_JSON_BYTES + 1)
                 break
             except HTTPError as exc:
+                if attempt == 0 and exc.code in {429, 502, 503, 504}:
+                    time.sleep(0.5)
+                    continue
                 raise EconomyError(f"物价接口返回 HTTP {exc.code}") from exc
             except (URLError, TimeoutError, OSError) as exc:
                 if attempt == 0:
@@ -873,17 +901,28 @@ class Poe2ScoutEconomyClient:
     async def _get_json(
         self, url: str, cache_seconds: int, force_refresh: bool = False
     ) -> Any:
+        now = time.monotonic()
         cached = self._cache.get(url)
-        if not force_refresh and cached and cached[0] > time.monotonic():
+        if not force_refresh and cached and cached[0] > now:
+            self._cache.move_to_end(url)
             return cached[1]
-        async with self._lock:
+        async with self._semaphore:
+            now = time.monotonic()
             cached = self._cache.get(url)
-            if not force_refresh and cached and cached[0] > time.monotonic():
+            if not force_refresh and cached and cached[0] > now:
+                self._cache.move_to_end(url)
                 return cached[1]
             result = await asyncio.to_thread(self._download_sync, url)
-            self._cache[url] = (time.monotonic() + cache_seconds, result)
-            if len(self._cache) > 256:
-                self._cache.pop(next(iter(self._cache)))
+            if cache_seconds > 0:
+                now = time.monotonic()
+                self._cache[url] = (now + cache_seconds, result)
+                self._cache.move_to_end(url)
+                if len(self._cache) > 256:
+                    expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
+                    for k in expired:
+                        self._cache.pop(k, None)
+                    while len(self._cache) > 256:
+                        self._cache.popitem(last=False)
             return result
 
     async def current_economy(self, force_refresh: bool = False) -> CurrencySnapshot:
@@ -921,13 +960,14 @@ class Poe2ScoutEconomyClient:
         if not valid_categories:
             raise EconomyError("Poe2Scout 当前赛季没有可用的经济分类")
 
-        for category in valid_categories:
+        async def _fetch_currency_category(category: dict[str, Any]) -> list[CurrencyRow]:
             category_id = category["ApiId"]
             source_label = category.get("Label")
             category_label = SCOUT_CATEGORY_LABELS.get(
                 category_id,
                 source_label[:60] if isinstance(source_label, str) else category_id,
             )
+            cat_rows: list[CurrencyRow] = []
             page = 1
             total_pages: int | None = None
             while page <= (total_pages if total_pages is not None else 1):
@@ -953,7 +993,7 @@ class Poe2ScoutEconomyClient:
                 )
                 if not isinstance(payload, dict) or payload.get("CurrentPage") != page:
                     raise EconomyError("Poe2Scout 返回了错误的物价分页")
-                rows.extend(category_rows)
+                cat_rows.extend(category_rows)
                 if total_pages is None:
                     total_pages = pages
                     if total_pages > 100:
@@ -961,6 +1001,13 @@ class Poe2ScoutEconomyClient:
                 elif pages != total_pages:
                     raise EconomyError("Poe2Scout 经济分类分页信息不一致")
                 page += 1
+            return cat_rows
+
+        category_batches = await asyncio.gather(
+            *(_fetch_currency_category(category) for category in valid_categories)
+        )
+        for batch in category_batches:
+            rows.extend(batch)
 
         # A source item may appear in more than one economy category. Keep one
         # row per stable Poe2DB/Wiki slug, preferring its higher Divine quote.
@@ -1054,10 +1101,11 @@ def parse_scout_currency_page(
                 logs.append((timestamp, index, price))
         if logs and all(timestamp is not None for timestamp, _, _ in logs):
             logs.sort(key=lambda entry: entry[0])
+            recent_logs = logs[-14:]
         else:
-            # Poe2Scout currently returns newest-first; reverse for the chart.
-            logs.reverse()
-        trend = tuple(entry[2] for entry in logs[:14])
+            # Poe2Scout currently returns newest-first; take latest 14 and reverse for chart.
+            recent_logs = list(reversed(logs[:14]))
+        trend = tuple(entry[2] for entry in recent_logs)
         change = None
         if len(trend) >= 2 and trend[0] > 0:
             change = (trend[-1] / trend[0] - 1) * 100
@@ -1072,6 +1120,7 @@ def parse_scout_currency_page(
                 sort_key=stable_key,
                 category=category_label[:60],
                 icon_url=safe_currency_icon_url(item.get("IconUrl")),
+                english_key=currency_key(name),
             )
         )
     return rows, pages
@@ -1154,7 +1203,7 @@ def render_currency_html(snapshot: CurrencySnapshot) -> str:
                 if row.sell_value > 0:
                     sell_value += " " + _safe_html(row.unit_label)
             buy_value = _format_price(row.value) if row.value > 0 else "暂无"
-            if row.unit_label:
+            if row.value > 0 and row.unit_label:
                 buy_value += " " + _safe_html(row.unit_label)
             sell_change = row.sell_change_percent
             sell_change_text = "—" if sell_change is None else f"{sell_change:+.1f}%"

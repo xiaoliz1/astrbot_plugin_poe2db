@@ -28,10 +28,10 @@ def parse_daily_refresh_times(value: object) -> tuple[time, ...]:
         if isinstance(raw, time):
             parsed.add(time(raw.hour, raw.minute))
             continue
-        raw = str(raw).strip()
+        raw = str(raw).strip().replace("：", ":")
         if raw == "24:00":
             raw = "00:00"
-        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", raw):
+        if not re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", raw):
             continue
         hour, minute = (int(part) for part in raw.split(":"))
         parsed.add(time(hour, minute))

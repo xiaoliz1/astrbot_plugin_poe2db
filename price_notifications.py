@@ -53,6 +53,11 @@ def _normalized_group_umo(umo: str) -> str | None:
     return f"{platform_id}:GroupMessage:{group_id}"
 
 
+def _is_bare_group_id(target: str) -> bool:
+    """Accept bare group IDs from any platform (numeric QQ, negative Telegram, Lark oc_, etc.)."""
+    return bool(target) and ":" not in target
+
+
 def _target_matches(umo: str, targets: tuple[str, ...]) -> bool:
     parts = group_umo_parts(umo)
     canonical = _canonical_group_umo(umo)
@@ -63,7 +68,7 @@ def _target_matches(umo: str, targets: tuple[str, ...]) -> bool:
         target_parts = group_umo_parts(target)
         if target_parts and _canonical_group_umo(target) == canonical:
             return True
-        if re.fullmatch(r"\d+", target) and target == group_id:
+        if _is_bare_group_id(target) and target == group_id:
             return True
     return False
 
@@ -119,10 +124,10 @@ def select_notification_targets(
             canonical = _canonical_group_umo(target)
             normalized = _normalized_group_umo(target)
             if canonical and normalized:
-                selected.setdefault(canonical, normalized)
+                selected.setdefault(canonical, known.get(canonical, normalized))
             continue
 
-        if not re.fullmatch(r"\d+", target):
+        if not _is_bare_group_id(target):
             continue
 
         matches = {

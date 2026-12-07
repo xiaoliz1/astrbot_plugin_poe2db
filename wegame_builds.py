@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import json
 import logging
+import time
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urljoin, urlsplit
@@ -19,6 +21,9 @@ POE2DB_SHARE_API_URL = "https://poe2db.tw/api/requestShareCode"
 _POE2DB_HOST = "poe2db.tw"
 _MAX_API_RESPONSE_BYTES = 128_000
 _MAX_BUILD_PAGE_BYTES = 5_000_000
+_CACHE_SECONDS = 600
+_CACHE_MAX = 64
+_RETRYABLE_HTTP_CODES = frozenset({429, 502, 503, 504})
 
 
 class WeGameBuildError(RuntimeError):
@@ -26,18 +31,37 @@ class WeGameBuildError(RuntimeError):
 
 
 class _PoBCodeParser(HTMLParser):
-    """Extract the PoB code input from a Poe2DB build page."""
+    """Extract the PoB code input/textarea from a Poe2DB build page."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.value = ""
+        self._in_textarea = False
+        self._textarea_chunks: list[str] = []
 
     def handle_starttag(self, tag, attrs):
-        if tag.casefold() != "input":
-            return
+        tag_lower = tag.casefold()
         attributes = dict(attrs)
-        if attributes.get("id") == "pobCode":
-            self.value = attributes.get("value", "") or ""
+        if attributes.get("id") != "pobCode":
+            return
+        if tag_lower == "input":
+            candidate = (attributes.get("value", "") or "").strip()
+            if candidate:
+                self.value = candidate
+        elif tag_lower == "textarea":
+            self._in_textarea = True
+            self._textarea_chunks = []
+
+    def handle_data(self, data):
+        if self._in_textarea:
+            self._textarea_chunks.append(data)
+
+    def handle_endtag(self, tag):
+        if self._in_textarea and tag.casefold() == "textarea":
+            self._in_textarea = False
+            candidate = "".join(self._textarea_chunks).strip()
+            if candidate and not self.value:
+                self.value = candidate
 
 
 def _is_poe2db_https_url(url: str) -> bool:
@@ -92,6 +116,7 @@ class WeGameBuildCodeResolver:
 
     def __init__(self, timeout_seconds: int = 15):
         self.timeout_seconds = max(5, min(int(timeout_seconds), 30))
+        self._cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
     async def convert(self, share_url: str) -> str:
         try:
@@ -102,20 +127,50 @@ class WeGameBuildCodeResolver:
             raise WeGameBuildError("请提供有效的 WeGame 分享链接。")
 
         share_code = wegame_share_code_from_url(parsed.value)
-        try:
-            return await asyncio.to_thread(self._resolve_sync, share_code)
-        except WeGameBuildError:
-            raise
-        except HTTPError as exc:
-            raise WeGameBuildError(f"Poe2DB 返回 HTTP {exc.code}，暂时无法读取构筑。") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise WeGameBuildError("无法连接 Poe2DB 分享接口或读取构筑页面，请稍后重试。") from exc
-        except Exception as exc:
-            LOGGER.warning(
-                "WeGame share resolution through Poe2DB failed (%s)",
-                type(exc).__name__,
-            )
-            raise WeGameBuildError("Poe2DB 没有返回可用的 PoB2 构筑数据。") from exc
+        now = time.monotonic()
+        cached = self._cache.get(share_code)
+        if cached and cached[0] > now:
+            self._cache.move_to_end(share_code)
+            return cached[1]
+        if cached:
+            self._cache.pop(share_code, None)
+
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                code = await asyncio.to_thread(self._resolve_sync, share_code)
+                self._cache[share_code] = (time.monotonic() + _CACHE_SECONDS, code)
+                self._cache.move_to_end(share_code)
+                while len(self._cache) > _CACHE_MAX:
+                    self._cache.popitem(last=False)
+                return code
+            except WeGameBuildError:
+                raise
+            except HTTPError as exc:
+                if exc.code in {301, 302, 303, 307, 308}:
+                    raise WeGameBuildError("Poe2DB 请求跳转到了不受支持的站点。") from exc
+                if attempt == 0 and exc.code in _RETRYABLE_HTTP_CODES:
+                    last_exc = exc
+                    await asyncio.sleep(0.5)
+                    continue
+                raise WeGameBuildError(
+                    f"Poe2DB 返回 HTTP {exc.code}，暂时无法读取构筑。"
+                ) from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                if attempt == 0:
+                    last_exc = exc
+                    await asyncio.sleep(0.5)
+                    continue
+                raise WeGameBuildError(
+                    "无法连接 Poe2DB 分享接口或读取构筑页面，请稍后重试。"
+                ) from exc
+            except Exception as exc:
+                LOGGER.warning(
+                    "WeGame share resolution through Poe2DB failed (%s)",
+                    type(exc).__name__,
+                )
+                raise WeGameBuildError("Poe2DB 没有返回可用的 PoB2 构筑数据。") from exc
+        raise WeGameBuildError("无法连接 Poe2DB 分享接口或读取构筑页面，请稍后重试。") from last_exc
 
     def _resolve_sync(self, share_code: str) -> str:
         opener = build_opener(_Poe2DBRedirectHandler())

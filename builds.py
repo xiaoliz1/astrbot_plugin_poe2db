@@ -11,6 +11,7 @@ import time
 import unicodedata
 import xml.etree.ElementTree as ET
 import zlib
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -23,6 +24,9 @@ _SUCCESS_CACHE_SECONDS = 300
 _EMPTY_CACHE_SECONDS = 45
 _PROFILE_CACHE_SECONDS = 300
 _POB_CODE_CACHE_SECONDS = 300
+_IDLE_SHUTDOWN_SECONDS = 300
+_MAX_CONCURRENT_CONTEXTS = 2
+_CONTEXT_CLOSE_TIMEOUT_SECONDS = 5.0
 _PROFILE_TEXT_LIMIT = 12_000
 _MAX_EQUIPMENT_TOOLTIPS = 36
 _POB_CODE_SELECTOR = 'input[aria-label*="Import code for Path of Building" i]'
@@ -56,6 +60,9 @@ def parse_pob_unique_items(pob_code: str | None) -> list[UniqueBuildItem] | None
         xml_bytes = _bounded_pob_inflate(compressed)
         if xml_bytes is None:
             return None
+        upper_head = xml_bytes[:4096].upper()
+        if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
+            return None
         root = ET.fromstring(xml_bytes)
     except (ValueError, ET.ParseError, zlib.error):
         return None
@@ -73,6 +80,8 @@ def parse_pob_unique_items(pob_code: str | None) -> list[UniqueBuildItem] | None
             (item_set for item_set in item_sets if item_set.get("id") == active_item_set_id),
             None,
         ) if active_item_set_id else item_sets[0]
+        if active_item_set is None and len(item_sets) == 1:
+            active_item_set = item_sets[0]
         if active_item_set is None:
             return None
         equipped_ids = [
@@ -80,10 +89,18 @@ def parse_pob_unique_items(pob_code: str | None) -> list[UniqueBuildItem] | None
             for slot in active_item_set.findall(".//Slot")
             if slot.get("itemId", "").strip() not in {"", "0"}
         ]
-    elif items_node.findall("Item"):
-        return None
     else:
-        return []
+        direct_slots = items_node.findall("Slot")
+        if direct_slots:
+            equipped_ids = [
+                slot.get("itemId", "").strip()
+                for slot in direct_slots
+                if slot.get("itemId", "").strip() not in {"", "0"}
+            ]
+        elif items_node.findall("Item"):
+            return None
+        else:
+            return []
 
     # Passive-tree sockets store their jewel item IDs in the active Spec.
     tree_node = root.find("Tree")
@@ -117,7 +134,7 @@ def parse_pob_unique_items(pob_code: str | None) -> list[UniqueBuildItem] | None
             (
                 index
                 for index, line in enumerate(lines)
-                if re.fullmatch(r"Rarity\s*:\s*Unique", line, re.IGNORECASE)
+                if re.fullmatch(r"Rarity\s*:\s*(?:Unique|Relic)", line, re.IGNORECASE)
             ),
             None,
         )
@@ -214,23 +231,27 @@ def character_profile_url_from_results(
         return None
 
     allowed_path_prefix = f"/poe2/builds/{league_slug}/character/"
-    matches: set[str] = set()
+    matches: dict[tuple[str, str, str], str] = {}
     for result in results:
         if _normalized_name(str(result.get("text", ""))) != target:
             continue
         href = str(result.get("href", "")).strip()
         if not href:
             continue
-        parsed = urlsplit(urljoin(POE_NINJA_BASE_URL, href))
+        try:
+            parsed = urlsplit(urljoin(POE_NINJA_BASE_URL, href))
+        except ValueError:
+            continue
         if (
             parsed.scheme != "https"
             or parsed.hostname != "poe.ninja"
             or not parsed.path.startswith(allowed_path_prefix)
         ):
             continue
-        matches.add(parsed.geturl())
+        canonical_key = (parsed.scheme, parsed.hostname, parsed.path.rstrip("/"))
+        matches.setdefault(canonical_key, parsed.geturl())
 
-    return next(iter(matches)) if len(matches) == 1 else None
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 def is_public_character_profile_url(profile_url: str, league_name: str) -> bool:
@@ -255,7 +276,7 @@ def is_public_character_profile_url(profile_url: str, league_name: str) -> bool:
     ):
         return False
 
-    path_parts = parsed.path[len(prefix) :].split("/")
+    path_parts = parsed.path[len(prefix) :].rstrip("/").split("/")
     if len(path_parts) != 2 or not all(path_parts):
         return False
     decoded_parts = [unquote(part) for part in path_parts]
@@ -323,14 +344,69 @@ class PoeNinjaBuildsResolver:
     ordinary filtered search link instead.
     """
 
-    def __init__(self, timeout_seconds: int = 15):
+    def __init__(self, timeout_seconds: int = 15, idle_shutdown_seconds: int = _IDLE_SHUTDOWN_SECONDS):
         self.timeout_ms = max(5_000, min(int(timeout_seconds) * 1_000, 30_000))
+        self.idle_shutdown_seconds = max(30, int(idle_shutdown_seconds))
         self._playwright: Any | None = None
         self._browser: Any | None = None
         self._lock = asyncio.Lock()
-        self._cache: dict[tuple[str, str], tuple[float, str | None]] = {}
-        self._profile_cache: dict[str, tuple[float, str | None]] = {}
-        self._pob_code_cache: dict[str, tuple[float, str | None]] = {}
+        self._page_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_CONTEXTS)
+        self._active_contexts = 0
+        self._idle_timer: asyncio.TimerHandle | None = None
+        self._cache: OrderedDict[tuple[str, str], tuple[float, str | None]] = OrderedDict()
+        self._profile_cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+        self._pob_code_cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+
+    def _cancel_idle_timer(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _schedule_idle_shutdown(self) -> None:
+        self._cancel_idle_timer()
+        if self._browser is None or self._active_contexts > 0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def _trigger() -> None:
+            self._idle_timer = None
+            if self._active_contexts == 0 and self._browser is not None:
+                loop.create_task(self._close_if_idle())
+
+        self._idle_timer = loop.call_later(self.idle_shutdown_seconds, _trigger)
+
+    async def _close_if_idle(self) -> None:
+        async with self._lock:
+            if self._active_contexts > 0:
+                return
+            await self._shutdown_browser_unlocked()
+
+    async def _acquire_browser(self):
+        async with self._lock:
+            self._cancel_idle_timer()
+            browser = await self._get_browser()
+            self._active_contexts += 1
+            return browser
+
+    async def _release_browser(self) -> None:
+        async with self._lock:
+            self._active_contexts = max(0, self._active_contexts - 1)
+            if self._active_contexts == 0:
+                self._schedule_idle_shutdown()
+
+    @staticmethod
+    async def _close_context_safely(context: Any | None, label: str) -> None:
+        if context is None:
+            return
+        try:
+            await asyncio.wait_for(
+                context.close(), timeout=_CONTEXT_CLOSE_TIMEOUT_SECONDS
+            )
+        except Exception:
+            LOGGER.debug("Unable to close %s", label, exc_info=True)
 
     async def resolve_character_url(
         self, character_name: str, league_name: str
@@ -340,16 +416,25 @@ class PoeNinjaBuildsResolver:
         key = (_league_slug(league_name), _normalized_name(character_name))
         now = time.monotonic()
 
-        async with self._lock:
+        cached = self._cache.get(key)
+        if cached and cached[0] > now:
+            self._cache.move_to_end(key)
+            return cached[1]
+        if cached:
+            self._cache.pop(key, None)
+
+        async with self._page_semaphore:
+            now = time.monotonic()
             cached = self._cache.get(key)
             if cached and cached[0] > now:
+                self._cache.move_to_end(key)
                 return cached[1]
-            if cached:
-                self._cache.pop(key, None)
 
             context = None
+            acquired = False
             try:
-                browser = await self._get_browser()
+                browser = await self._acquire_browser()
+                acquired = True
                 context = await browser.new_context(locale="en-US")
                 page = await context.new_page()
                 await page.route("**/*", self._route_public_page)
@@ -387,6 +472,7 @@ class PoeNinjaBuildsResolver:
                     _SUCCESS_CACHE_SECONDS if resolved else _EMPTY_CACHE_SECONDS
                 )
                 self._cache[key] = (time.monotonic() + cache_seconds, resolved)
+                self._cache.move_to_end(key)
                 self._trim_cache()
                 return resolved
             except Exception as exc:
@@ -400,14 +486,13 @@ class PoeNinjaBuildsResolver:
                     time.monotonic() + _EMPTY_CACHE_SECONDS,
                     None,
                 )
+                self._cache.move_to_end(key)
                 self._trim_cache()
                 return None
             finally:
-                if context is not None:
-                    try:
-                        await context.close()
-                    except Exception:
-                        LOGGER.debug("Unable to close poe.ninja browser context", exc_info=True)
+                await self._close_context_safely(context, "poe.ninja browser context")
+                if acquired:
+                    await self._release_browser()
 
     async def read_character_pob_code(
         self, profile_url: str, league_name: str
@@ -418,16 +503,25 @@ class PoeNinjaBuildsResolver:
 
         cache_key = urlsplit(profile_url).geturl()
         now = time.monotonic()
-        async with self._lock:
+        cached = self._pob_code_cache.get(cache_key)
+        if cached and cached[0] > now:
+            self._pob_code_cache.move_to_end(cache_key)
+            return cached[1]
+        if cached:
+            self._pob_code_cache.pop(cache_key, None)
+
+        async with self._page_semaphore:
+            now = time.monotonic()
             cached = self._pob_code_cache.get(cache_key)
             if cached and cached[0] > now:
+                self._pob_code_cache.move_to_end(cache_key)
                 return cached[1]
-            if cached:
-                self._pob_code_cache.pop(cache_key, None)
 
             context = None
+            acquired = False
             try:
-                browser = await self._get_browser()
+                browser = await self._acquire_browser()
+                acquired = True
                 context = await browser.new_context(locale="en-US")
                 page = await context.new_page()
                 await page.route("**/*", self._route_public_page)
@@ -452,6 +546,7 @@ class PoeNinjaBuildsResolver:
                     + (_POB_CODE_CACHE_SECONDS if code else _EMPTY_CACHE_SECONDS),
                     code,
                 )
+                self._pob_code_cache.move_to_end(cache_key)
                 self._trim_pob_code_cache()
                 return code
             except Exception as exc:
@@ -463,16 +558,13 @@ class PoeNinjaBuildsResolver:
                     time.monotonic() + _EMPTY_CACHE_SECONDS,
                     None,
                 )
+                self._pob_code_cache.move_to_end(cache_key)
                 self._trim_pob_code_cache()
                 return None
             finally:
-                if context is not None:
-                    try:
-                        await context.close()
-                    except Exception:
-                        LOGGER.debug(
-                            "Unable to close poe.ninja PoB context", exc_info=True
-                        )
+                await self._close_context_safely(context, "poe.ninja PoB context")
+                if acquired:
+                    await self._release_browser()
 
     async def read_character_build_text(
         self, profile_url: str, league_name: str
@@ -487,16 +579,25 @@ class PoeNinjaBuildsResolver:
 
         cache_key = urlsplit(profile_url).geturl()
         now = time.monotonic()
-        async with self._lock:
+        cached = self._profile_cache.get(cache_key)
+        if cached and cached[0] > now:
+            self._profile_cache.move_to_end(cache_key)
+            return cached[1]
+        if cached:
+            self._profile_cache.pop(cache_key, None)
+
+        async with self._page_semaphore:
+            now = time.monotonic()
             cached = self._profile_cache.get(cache_key)
             if cached and cached[0] > now:
+                self._profile_cache.move_to_end(cache_key)
                 return cached[1]
-            if cached:
-                self._profile_cache.pop(cache_key, None)
 
             context = None
+            acquired = False
             try:
-                browser = await self._get_browser()
+                browser = await self._acquire_browser()
+                acquired = True
                 context = await browser.new_context(locale="en-US")
                 page = await context.new_page()
                 await page.route("**/*", self._route_public_page)
@@ -527,6 +628,7 @@ class PoeNinjaBuildsResolver:
                     time.monotonic() + _PROFILE_CACHE_SECONDS,
                     result or None,
                 )
+                self._profile_cache.move_to_end(cache_key)
                 self._trim_profile_cache()
                 return result or None
             except Exception as exc:
@@ -538,17 +640,13 @@ class PoeNinjaBuildsResolver:
                     time.monotonic() + _EMPTY_CACHE_SECONDS,
                     None,
                 )
+                self._profile_cache.move_to_end(cache_key)
                 self._trim_profile_cache()
                 return None
             finally:
-                if context is not None:
-                    try:
-                        await context.close()
-                    except Exception:
-                        LOGGER.debug(
-                            "Unable to close poe.ninja profile context",
-                            exc_info=True,
-                        )
+                await self._close_context_safely(context, "poe.ninja profile context")
+                if acquired:
+                    await self._release_browser()
 
     async def _read_equipment_tooltips(self, page) -> list[str]:
         """Collect item text exposed by the public page's visible hover tooltips."""
@@ -590,22 +688,26 @@ class PoeNinjaBuildsResolver:
                 continue
         return collected
 
+    async def _shutdown_browser_unlocked(self) -> None:
+        self._cancel_idle_timer()
+        browser, playwright = self._browser, self._playwright
+        self._browser = None
+        self._playwright = None
+        if browser is not None:
+            try:
+                await asyncio.wait_for(browser.close(), timeout=_CONTEXT_CLOSE_TIMEOUT_SECONDS)
+            except Exception:
+                LOGGER.debug("Unable to close poe.ninja browser", exc_info=True)
+        if playwright is not None:
+            try:
+                await asyncio.wait_for(playwright.stop(), timeout=_CONTEXT_CLOSE_TIMEOUT_SECONDS)
+            except Exception:
+                LOGGER.debug("Unable to stop Playwright", exc_info=True)
+
     async def close(self) -> None:
         """Close the lazily started Chromium process during plugin unload."""
         async with self._lock:
-            browser, playwright = self._browser, self._playwright
-            self._browser = None
-            self._playwright = None
-            if browser is not None:
-                try:
-                    await browser.close()
-                except Exception:
-                    LOGGER.debug("Unable to close poe.ninja browser", exc_info=True)
-            if playwright is not None:
-                try:
-                    await playwright.stop()
-                except Exception:
-                    LOGGER.debug("Unable to stop Playwright", exc_info=True)
+            await self._shutdown_browser_unlocked()
 
     async def _get_browser(self):
         if self._browser is not None and self._browser.is_connected():
@@ -636,22 +738,30 @@ class PoeNinjaBuildsResolver:
                     headless=True,
                     executable_path=system_chromium,
                 )
-        except Exception:
-            await self._playwright.stop()
+        except BaseException:
+            playwright = self._playwright
             self._playwright = None
+            if playwright is not None:
+                try:
+                    await playwright.stop()
+                except Exception:
+                    pass
             raise
         return self._browser
 
     @staticmethod
     async def _route_public_page(route) -> None:
-        request = route.request
-        hostname = urlsplit(request.url).hostname or ""
-        if hostname != "poe.ninja" and not hostname.endswith(".poe.ninja"):
-            await route.abort()
-        elif request.resource_type in {"image", "font", "media"}:
-            await route.abort()
-        else:
-            await route.continue_()
+        try:
+            request = route.request
+            hostname = urlsplit(request.url).hostname or ""
+            if hostname != "poe.ninja" and not hostname.endswith(".poe.ninja"):
+                await route.abort()
+            elif request.resource_type in {"image", "font", "media"}:
+                await route.abort()
+            else:
+                await route.continue_()
+        except Exception:
+            LOGGER.debug("Ignoring Playwright route error on closing page", exc_info=True)
 
     def _trim_cache(self) -> None:
         now = time.monotonic()
@@ -659,7 +769,7 @@ class PoeNinjaBuildsResolver:
             if expires <= now:
                 self._cache.pop(key, None)
         while len(self._cache) > 128:
-            self._cache.pop(next(iter(self._cache)))
+            self._cache.popitem(last=False)
 
     def _trim_profile_cache(self) -> None:
         now = time.monotonic()
@@ -667,7 +777,7 @@ class PoeNinjaBuildsResolver:
             if expires <= now:
                 self._profile_cache.pop(key, None)
         while len(self._profile_cache) > 64:
-            self._profile_cache.pop(next(iter(self._profile_cache)))
+            self._profile_cache.popitem(last=False)
 
     def _trim_pob_code_cache(self) -> None:
         now = time.monotonic()
@@ -675,4 +785,4 @@ class PoeNinjaBuildsResolver:
             if expires <= now:
                 self._pob_code_cache.pop(key, None)
         while len(self._pob_code_cache) > 16:
-            self._pob_code_cache.pop(next(iter(self._pob_code_cache)))
+            self._pob_code_cache.popitem(last=False)

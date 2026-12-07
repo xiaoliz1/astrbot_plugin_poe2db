@@ -6,10 +6,11 @@ import asyncio
 import json
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from bs4 import BeautifulSoup
 
@@ -53,13 +54,24 @@ def search_url(term: str, locale: str = "cn") -> str:
     return BASE_URLS[locale] + "search?" + urlencode({"q": term})
 
 
+def _decode_first_json(text: str, opener: str) -> object | None:
+    decoder = json.JSONDecoder()
+    pos = 0
+    raw = text or ""
+    while True:
+        idx = raw.find(opener, pos)
+        if idx < 0:
+            return None
+        try:
+            value, _ = decoder.raw_decode(raw, idx)
+            return value
+        except ValueError:
+            pos = idx + 1
+
+
 def parse_query_terms(model_text: str, question: str) -> list[str]:
     """Read a short JSON term list; fall back to a term from the question."""
-    match = re.search(r"\[[\s\S]*?\]", model_text or "")
-    try:
-        parsed = json.loads(match.group(0)) if match else []
-    except (ValueError, TypeError):
-        parsed = []
+    parsed = _decode_first_json(model_text or "", "[")
     if not isinstance(parsed, list):
         parsed = []
 
@@ -90,11 +102,7 @@ def parse_multilingual_names(
     model_text: str, max_names: int = 2
 ) -> dict[str, list[str]]:
     """Parse bounded Chinese, Traditional Chinese, and English names from JSON."""
-    match = re.search(r"\{[\s\S]*\}", model_text or "")
-    try:
-        parsed = json.loads(match.group(0)) if match else None
-    except (ValueError, TypeError):
-        parsed = None
+    parsed = _decode_first_json(model_text or "", "{")
     if not isinstance(parsed, dict):
         return {locale: [] for locale in ("zh", "tw", "en")}
 
@@ -137,22 +145,37 @@ def parse_multilingual_terms(model_text: str, question: str) -> tuple[list[str],
     return primary[:2], names[:6]
 
 
+class _AllowedPoe2DBRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not Poe2DBClient._allowed(newurl):
+            raise Poe2DBError("站点跳转到了指定资料范围以外")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class Poe2DBClient:
     def __init__(self, timeout_seconds: int = 15, cache_seconds: int = 900):
         self.timeout_seconds = timeout_seconds
         self.cache_seconds = cache_seconds
-        self._cache: dict[str, tuple[float, str]] = {}
+        self._cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._resolved_urls: dict[str, str] = {}
         self._semaphore = asyncio.Semaphore(2)
 
     @staticmethod
     def _allowed(url: str) -> bool:
-        parts = urlsplit(url)
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError:
+            return False
+        decoded_segments = [unquote(seg) for seg in parts.path.split("/")]
+        if any(seg in {".", ".."} or "\\" in seg for seg in decoded_segments):
+            return False
         return (
             parts.scheme == "https"
             and parts.hostname == "poe2db.tw"
-            and parts.port is None
+            and port is None
             and parts.username is None
+            and parts.password is None
             and (
                 any(parts.path.startswith(f"/{locale}/") for locale in BASE_URLS)
                 or parts.path == "/us/League"
@@ -167,13 +190,17 @@ class Poe2DBClient:
             headers={"User-Agent": USER_AGENT, "Accept": "text/html"},
         )
         try:
-            with urlopen(request, timeout=self.timeout_seconds) as response:
+            with build_opener(_AllowedPoe2DBRedirects()).open(
+                request, timeout=self.timeout_seconds
+            ) as response:
                 resolved_url = response.geturl()
                 if not self._allowed(resolved_url):
                     raise Poe2DBError("站点跳转到了指定资料范围以外")
                 if response.headers.get_content_type() != "text/html":
                     raise Poe2DBError("站点返回的不是 HTML 页面")
                 data = response.read(MAX_RESPONSE_BYTES + 1)
+        except Poe2DBError:
+            raise
         except HTTPError as exc:
             raise Poe2DBError(f"站点返回 HTTP {exc.code}") from exc
         except (URLError, TimeoutError, OSError) as exc:
@@ -186,16 +213,29 @@ class Poe2DBClient:
         now = time.monotonic()
         cached = self._cache.get(url)
         if cached and cached[0] > now:
+            self._cache.move_to_end(url)
             return cached[1]
         async with self._semaphore:
+            now = time.monotonic()
+            cached = self._cache.get(url)
+            if cached and cached[0] > now:
+                self._cache.move_to_end(url)
+                return cached[1]
             resolved_url, html = await asyncio.to_thread(self._download_sync, url)
-        self._resolved_urls[url] = resolved_url
-        self._cache[url] = (time.monotonic() + self.cache_seconds, html)
-        if len(self._cache) > 64:
-            old_url = next(iter(self._cache))
-            self._cache.pop(old_url)
-            self._resolved_urls.pop(old_url, None)
-        return html
+            self._resolved_urls[url] = resolved_url
+            if self.cache_seconds > 0:
+                now = time.monotonic()
+                self._cache[url] = (now + self.cache_seconds, html)
+                self._cache.move_to_end(url)
+                if len(self._cache) > 64:
+                    expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
+                    for k in expired:
+                        self._cache.pop(k, None)
+                        self._resolved_urls.pop(k, None)
+                    while len(self._cache) > 64:
+                        old_url, _ = self._cache.popitem(last=False)
+                        self._resolved_urls.pop(old_url, None)
+            return html
 
     @staticmethod
     def _title(soup: BeautifulSoup) -> str:
@@ -215,11 +255,15 @@ class Poe2DBClient:
 
     @classmethod
     def _clean_url(cls, base: str, href: str) -> str | None:
-        full = urljoin(base, href)
-        if not cls._allowed(full):
+        try:
+            full = urljoin(base, href)
+            if not cls._allowed(full):
+                return None
+            parts = urlsplit(full)
+            base_segments = urlsplit(base).path.split("/", 2)
+        except ValueError:
             return None
-        parts = urlsplit(full)
-        locale = urlsplit(base).path.split("/", 2)[1]
+        locale = base_segments[1] if len(base_segments) > 1 else ""
         if locale not in BASE_URLS or not parts.path.startswith(f"/{locale}/"):
             return None
         if parts.path == f"/{locale}/search":
@@ -349,6 +393,8 @@ class Poe2DBClient:
         name = re.sub(r"\s+", " ", item_name).strip()
         if not name or len(name) > 100 or "://" in name or locale not in {"us", "cn"}:
             return None
+        if locale == "us" and not league_name.strip():
+            return None
 
         query_url = search_url(name, "us")
         try:
@@ -434,6 +480,7 @@ class Poe2DBClient:
                     name,
                     chinese_name,
                     market_url,
+                    article_url=chinese_article[0] if chinese_article else None,
                     localized_mods=localized_mods,
                     traditional_name=traditional_name,
                 )
@@ -531,9 +578,9 @@ class Poe2DBClient:
         )
         try:
             soup = BeautifulSoup(await self._fetch(chinese_url), "html.parser")
+            self._check_challenge(self._title(soup))
         except Poe2DBError:
             return None
-        self._check_challenge(self._title(soup))
         title = self._article_heading(soup)
         resolved_url = self._resolved_urls.get(chinese_url, chinese_url)
         return (resolved_url, soup, title) if title else None
@@ -574,7 +621,10 @@ class Poe2DBClient:
         candidates: list[tuple[int, str]] = []
 
         for anchor in root.find_all("a", href=True):
-            candidate = urljoin(page_url, str(anchor.get("href", "")))
+            try:
+                candidate = urljoin(page_url, str(anchor.get("href", "")))
+            except ValueError:
+                continue
             if cls._allowed_image_url(candidate):
                 label = anchor.get_text(" ", strip=True).casefold()
                 priority = 1 if label in {"image", "图片", "圖片", "图标", "圖標"} else 2
@@ -588,13 +638,19 @@ class Poe2DBClient:
                 candidates_in_attribute = value.split(",") if attribute == "srcset" else [value]
                 for item in candidates_in_attribute:
                     candidate_value = item.strip().split()[0] if item.strip() else ""
-                    candidate = urljoin(page_url, candidate_value)
+                    try:
+                        candidate = urljoin(page_url, candidate_value)
+                    except ValueError:
+                        continue
                     if cls._allowed_image_url(candidate):
                         candidates.append((3, candidate))
 
         metadata_image = soup.find("meta", attrs={"property": "og:image", "content": True})
         if metadata_image:
-            candidate = urljoin(page_url, str(metadata_image.get("content", "")))
+            try:
+                candidate = urljoin(page_url, str(metadata_image.get("content", "")))
+            except ValueError:
+                candidate = ""
             if cls._allowed_image_url(candidate):
                 # Prefer the page's declared preview image; page-content may
                 # begin with unrelated atlas and minimap artwork.
@@ -628,7 +684,9 @@ class Poe2DBClient:
         text = re.sub(r"\s+", " ", root.get_text(" ", strip=True)).strip()
         if len(text) <= max_chars:
             return text
-        return text[:max_chars].rsplit(" ", 1)[0]
+        cut = text[:max_chars]
+        space_pos = cut.rfind(" ")
+        return cut[:space_pos].rstrip() if space_pos >= int(max_chars * 0.8) else cut
 
     @classmethod
     def _source_from_page(
@@ -672,7 +730,8 @@ class Poe2DBClient:
     @staticmethod
     def _source_key(url: str) -> str:
         parts = urlsplit(url)
-        slug = parts.path.split("/", 2)[2]
+        segments = parts.path.split("/", 2)
+        slug = segments[2] if len(segments) > 2 else parts.path
         return slug.casefold() + ("?" + parts.query if parts.query else "")
 
     async def find_sources_by_term(

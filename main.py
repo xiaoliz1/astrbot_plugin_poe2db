@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
+import logging
+import os
 import re
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from astrbot.api import AstrBotConfig
+try:
+    from astrbot.api import logger as astrbot_logger
+except ImportError:
+    astrbot_logger = logging.getLogger(__name__)
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core.utils.session_waiter import (
@@ -14,7 +25,26 @@ from astrbot.core.utils.session_waiter import (
     SessionFilter,
     session_waiter,
 )
-from quart import jsonify
+try:
+    from astrbot.api.web import json_response as _web_json_response
+except ImportError:
+    _web_json_response = None
+from quart import jsonify, request as quart_request
+
+LOGGER = astrbot_logger or logging.getLogger(__name__)
+_PENDING_PRICE_TTL_SECONDS = 24 * 60 * 60
+_PENDING_PRICE_MAX_ATTEMPTS = 3
+_PENDING_PRICE_MAX_ITEMS = 500
+_MAX_KNOWN_GROUPS = 2000
+
+
+def _json_api_response(payload: dict[str, object], status: int = 200):
+    if _web_json_response is not None:
+        return _web_json_response(payload, status=status)
+    response = jsonify(payload)
+    if status != 200:
+        return response, status
+    return response
 
 from .build_analysis import BuildAnalysisService
 from .builds import (
@@ -164,7 +194,7 @@ def _flatten_term_sources(
 
 class _SenderSessionFilter(SessionFilter):
     def filter(self, event: AstrMessageEvent) -> str:
-        identity = (event.unified_msg_origin, event.get_sender_id())
+        identity = (str(event.unified_msg_origin), str(event.get_sender_id()))
         return "astrbot_plugin_poe2db:choice:" + repr(identity)
 
 
@@ -172,7 +202,7 @@ class _SenderSessionFilter(SessionFilter):
     "astrbot_plugin_poe2db",
     "xiaoliz1",
     "流放之路2资料问答",
-    "1.22.18",
+    "1.22.19",
     "https://github.com/xiaoliz1/astrbot_plugin_poe2db",
 )
 class Poe2DBPlugin(Star):
@@ -191,7 +221,9 @@ class Poe2DBPlugin(Star):
         self.poe_ninja_card_resolver = PoeNinjaCardResolver(timeout)
         self.wegame_build_resolver = WeGameBuildCodeResolver(timeout)
         self._price_snapshots: dict[str, CurrencySnapshot] = {}
-        data_dir = StarTools.get_data_dir("astrbot_plugin_poe2db")
+        data_dir = Path(StarTools.get_data_dir("astrbot_plugin_poe2db"))
+        self._data_dir = data_dir
+        self._known_groups_path = data_dir / "known_groups.json"
         self._official_update_store = OfficialUpdateStore(data_dir)
         self._launch_reminder_store = LaunchReminderStore(data_dir)
         self.pob_share_client = Poe2DBPobClient(timeout, data_dir)
@@ -210,9 +242,13 @@ class Poe2DBPlugin(Star):
         self._price_images = dict(self._price_image_store.images)
         self._price_image_updated_at = dict(self._price_image_store.updated_at)
         self._national_chinese_names: dict[str, str] = {"divineorb": "神圣石"}
-        self._pending_price_requests: set[tuple[str, str]] = set()
-        self._known_group_umos: set[str] = set()
+        self._pending_price_requests: dict[tuple[str, str], tuple[float, int]] = {}
+        self._known_group_umos: set[str] = self._load_known_group_umos()
+        self._known_groups_save_task: asyncio.Task[None] | None = None
         self._price_refresh_lock = asyncio.Lock()
+        self._closing = False
+        self._last_price_refresh_complete = False
+        self._last_auto_refresh_at: str | None = None
         self._manual_price_refresh_task: asyncio.Task[None] | None = None
         self._manual_price_refresh_state = "idle"
         self._manual_price_refresh_message = "后台每小时自动采集；也可以在此手动采集。"
@@ -230,6 +266,12 @@ class Poe2DBPlugin(Star):
             ["POST"],
             "手动采集 PoE2 物价",
         )
+        context.register_web_api(
+            "/astrbot_plugin_poe2db/price/preview",
+            self._price_dashboard_preview_api,
+            ["GET"],
+            "预览已生成的 PoE2 物价图片",
+        )
         self._price_refresh_task = asyncio.create_task(self._price_refresh_loop())
         self._official_update_task = asyncio.create_task(
             self._official_update_loop()
@@ -240,6 +282,7 @@ class Poe2DBPlugin(Star):
 
     async def terminate(self) -> None:
         """Stop background price tasks when AstrBot unloads the plugin."""
+        self._closing = True
         tasks = [
             task
             for task in (
@@ -247,6 +290,7 @@ class Poe2DBPlugin(Star):
                 self._manual_price_refresh_task,
                 self._official_update_task,
                 self._launch_reminder_task,
+                self._known_groups_save_task,
             )
             if task is not None and not task.done()
         ]
@@ -255,6 +299,45 @@ class Poe2DBPlugin(Star):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.builds_resolver.close()
+
+    def _load_known_group_umos(self) -> set[str]:
+        try:
+            payload = json.loads(self._known_groups_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, ValueError):
+            return set()
+        raw_items = payload.get("groups", []) if isinstance(payload, dict) else []
+        if not isinstance(raw_items, list):
+            return set()
+        return {
+            str(item).strip()
+            for item in raw_items
+            if isinstance(item, str) and group_umo_parts(item.strip())
+        }
+
+    def _write_known_group_umos_sync(self, groups: list[str]) -> None:
+        self._data_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = self._known_groups_path.with_name(
+            f".{self._known_groups_path.name}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            temp_path.write_text(
+                json.dumps(
+                    {"version": 1, "groups": groups[:_MAX_KNOWN_GROUPS]},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(temp_path, self._known_groups_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    async def _persist_known_group_umos(self) -> None:
+        snapshot = sorted(self._known_group_umos)
+        try:
+            await asyncio.to_thread(self._write_known_group_umos_sync, snapshot)
+        except Exception as exc:
+            LOGGER.warning("保存已知群会话列表失败：%s", exc)
 
     def _price_local_timestamp(self) -> str:
         offset_hours = normalize_utc_offset_hours(
@@ -265,27 +348,134 @@ class Poe2DBPlugin(Star):
         )
 
     def _price_dashboard_status(self) -> dict[str, object]:
+        manual_running = (
+            self._manual_price_refresh_task is not None
+            and not self._manual_price_refresh_task.done()
+        )
+        lock_busy = self._price_refresh_lock.locked()
+        if manual_running:
+            state = "running"
+            message = self._manual_price_refresh_message
+        elif lock_busy:
+            state = "running"
+            message = "后台定时采集正在运行，请稍候……"
+        else:
+            state = self._manual_price_refresh_state
+            message = self._manual_price_refresh_message
+
+        destinations = self._price_notification_destinations()
+        refresh_slots = [
+            slot.strftime("%H:%M")
+            for slot in parse_daily_refresh_times(
+                self.config.get("price_refresh_times")
+            )
+        ]
+        recent_updates = [
+            {
+                "id": item.id,
+                "title": item.title,
+                "url": item.url,
+                "category": item.category,
+            }
+            for item in self._official_update_store.recent_updates[:8]
+        ]
         return {
-            "state": self._manual_price_refresh_state,
-            "message": self._manual_price_refresh_message,
+            "state": state,
+            "message": message,
             "started_at": self._manual_price_refresh_started_at,
             "completed_at": self._manual_price_refresh_completed_at,
+            "auto_refresh_at": self._last_auto_refresh_at,
             "tables": {
                 market: {
-                    "ready": bool(self._price_images.get(market)),
+                    "ready": bool(
+                        self._price_images.get(market)
+                        and Path(self._price_images[market]).is_file()
+                    ),
                     "updated_at": self._price_image_updated_at.get(market),
+                    "league": (
+                        self._price_snapshots[market].league
+                        if market in self._price_snapshots
+                        else None
+                    ),
                 }
                 for market in ("international", "national")
             },
+            "notifications": {
+                "price_enabled": self._price_notification_enabled(),
+                "official_enabled": self._official_update_notification_enabled(),
+                "launch_enabled": self._launch_reminder_enabled(),
+                "mode": str(
+                    self.config.get("price_notification_mode", "whitelist")
+                ),
+                "target_count": len(destinations),
+                "known_group_count": len(self._known_group_umos),
+                "refresh_times": refresh_slots,
+                "timezone_offset": normalize_utc_offset_hours(
+                    self.config.get("price_timezone_offset"), 8.0
+                ),
+            },
+            "official_updates": recent_updates,
         }
 
     async def _price_dashboard_status_api(self):
-        return jsonify(self._price_dashboard_status())
+        return _json_api_response(self._price_dashboard_status())
+
+    async def _price_dashboard_preview_api(self):
+        market = str(quart_request.args.get("market", "international") or "").strip().lower()
+        if market not in {"international", "national"}:
+            return _json_api_response({"ok": False, "error": "无效的区服参数"}, status=400)
+        image_path = self._price_images.get(market)
+        if not image_path or not Path(image_path).is_file():
+            return _json_api_response(
+                {
+                    "ok": False,
+                    "market": market,
+                    "ready": False,
+                    "error": "该区服尚无已生成的物价图片",
+                },
+                status=404,
+            )
+
+        def _read_data_url(path_str: str) -> str:
+            path = Path(path_str)
+            with self._price_image_store.pin(path):
+                raw = path.read_bytes()
+            ext = path.suffix.lower().lstrip(".")
+            mime = "image/jpeg" if ext in {"jpg", "jpeg"} else f"image/{ext or 'png'}"
+            encoded = base64.b64encode(raw).decode("ascii")
+            return f"data:{mime};base64,{encoded}"
+
+        try:
+            data_url = await asyncio.to_thread(_read_data_url, image_path)
+        except OSError as exc:
+            LOGGER.warning("读取物价预览图片失败 (%s): %s", market, exc)
+            return _json_api_response(
+                {"ok": False, "market": market, "error": "读取图片失败，请稍后重试"},
+                status=500,
+            )
+        return _json_api_response(
+            {
+                "ok": True,
+                "market": market,
+                "ready": True,
+                "updated_at": self._price_image_updated_at.get(market),
+                "data_url": data_url,
+            }
+        )
 
     async def _start_manual_price_refresh_api(self):
+        if self._closing:
+            return _json_api_response(
+                {
+                    **self._price_dashboard_status(),
+                    "state": "cancelled",
+                    "message": "插件正在卸载或重载，无法启动新的采集任务。",
+                },
+                status=503,
+            )
         task = self._manual_price_refresh_task
-        if task is not None and not task.done():
-            return jsonify(self._price_dashboard_status())
+        if (task is not None and not task.done()) or self._price_refresh_lock.locked():
+            return _json_api_response(self._price_dashboard_status())
 
         self._manual_price_refresh_state = "running"
         self._manual_price_refresh_message = "正在采集国际服和国服价格并生成图片……"
@@ -294,7 +484,7 @@ class Poe2DBPlugin(Star):
         self._manual_price_refresh_task = asyncio.create_task(
             self._run_manual_price_refresh()
         )
-        return jsonify(self._price_dashboard_status())
+        return _json_api_response(self._price_dashboard_status())
 
     async def _run_manual_price_refresh(self) -> None:
         try:
@@ -328,9 +518,15 @@ class Poe2DBPlugin(Star):
             self._manual_price_refresh_completed_at = self._price_local_timestamp()
 
     def _warn_price_refresh(self, source: str, error: object) -> None:
-        plugin_logger = getattr(self, "logger", None)
-        if plugin_logger and hasattr(plugin_logger, "warning"):
-            plugin_logger.warning(f"{source}物价表刷新失败，保留最近成功数据：{error}")
+        LOGGER.warning("%s物价表刷新失败，保留最近成功数据：%s", source, error)
+
+    async def _sleep_until(self, run_at: datetime, tz) -> None:
+        """Sleep until wall-clock ``run_at`` without early-wakeup double firing."""
+        while True:
+            remaining = (run_at - datetime.now(tz)).total_seconds()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(remaining, 300.0))
 
     async def _refresh_price_tables(self) -> bool:
         complete = True
@@ -387,8 +583,10 @@ class Poe2DBPlugin(Star):
                 )
                 for market, image_path in zip(updated_markets, render_results):
                     if isinstance(image_path, str) and image_path:
+                        persisted_path: str | None = None
                         try:
-                            persisted_path = self._price_image_store.save_replacement(
+                            persisted_path = await asyncio.to_thread(
+                                self._price_image_store.save_replacement,
                                 market,
                                 image_path,
                                 self._price_snapshots[market].generated_at,
@@ -399,6 +597,14 @@ class Poe2DBPlugin(Star):
                             )
                             complete = False
                             continue
+                        finally:
+                            try:
+                                src = Path(image_path).resolve()
+                                dst = Path(persisted_path).resolve() if persisted_path else None
+                                if dst is None or src != dst:
+                                    src.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                         self._price_images[market] = persisted_path
                         self._price_image_updated_at[market] = (
                             self._price_image_store.updated_at[market]
@@ -407,16 +613,20 @@ class Poe2DBPlugin(Star):
                         self._warn_price_refresh(f"{market}物价图片生成", image_path)
                         complete = False
 
+            self._last_price_refresh_complete = complete
+            if updated_markets:
+                self._last_auto_refresh_at = self._price_local_timestamp()
+
         return complete
 
     async def _price_refresh_loop(self) -> None:
-        complete = False
         try:
-            complete = await self._refresh_price_tables()
+            self._last_price_refresh_complete = await self._refresh_price_tables()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self._warn_price_refresh("物价", exc)
+            self._last_price_refresh_complete = False
 
         try:
             await self._notify_pending_price_requests()
@@ -441,37 +651,36 @@ class Poe2DBPlugin(Star):
                 (next_notification, "notification"),
                 (next_collection, "collection"),
             ]
-            if not complete:
+            if not self._last_price_refresh_complete:
                 events.append((now + timedelta(minutes=15), "retry"))
             run_at = min(event_time for event_time, _ in events)
-            delay_seconds = max(
-                1.0, (run_at - datetime.now(schedule_timezone)).total_seconds()
-            )
-            await asyncio.sleep(delay_seconds)
+            await self._sleep_until(run_at, schedule_timezone)
 
             due_events = {
                 event_name
                 for event_time, event_name in events
                 if event_time == run_at
             }
-            if "notification" in due_events:
+            if "notification" in due_events and self._price_notification_enabled():
                 notify_after_success = True
 
             if due_events & {"collection", "retry"}:
                 try:
-                    complete = await self._refresh_price_tables()
+                    self._last_price_refresh_complete = (
+                        await self._refresh_price_tables()
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     self._warn_price_refresh("物价", exc)
-                    complete = False
+                    self._last_price_refresh_complete = False
 
                 try:
                     await self._notify_pending_price_requests()
                 except Exception as exc:
                     self._warn_price_refresh("物价查询回告", exc)
 
-            if complete and notify_after_success:
+            if self._last_price_refresh_complete and notify_after_success:
                 try:
                     await self._send_scheduled_price_notifications()
                 except Exception as exc:
@@ -491,9 +700,7 @@ class Poe2DBPlugin(Star):
         return bool(value)
 
     def _warn_launch_reminder(self, source: str, error: object) -> None:
-        plugin_logger = getattr(self, "logger", None)
-        if plugin_logger and hasattr(plugin_logger, "warning"):
-            plugin_logger.warning(f"PoE2 开服提醒{source}失败：{error}")
+        LOGGER.warning("PoE2 开服提醒%s失败：%s", source, error)
 
     async def _launch_reminder_loop(self) -> None:
         """Send one launch reminder to each configured notification group."""
@@ -555,9 +762,7 @@ class Poe2DBPlugin(Star):
         return complete
 
     def _warn_official_update(self, source: str, error: object) -> None:
-        plugin_logger = getattr(self, "logger", None)
-        if plugin_logger and hasattr(plugin_logger, "warning"):
-            plugin_logger.warning(f"GGG 官方公告{source}失败：{error}")
+        LOGGER.warning("GGG 官方公告%s失败：%s", source, error)
 
     async def _official_update_loop(self) -> None:
         """Scan GGG forums on the configured notice schedule and send new posts."""
@@ -598,10 +803,7 @@ class Poe2DBPlugin(Star):
                 )
             else:
                 run_at = retry_at.astimezone(schedule_timezone)
-            delay_seconds = max(
-                1.0, (run_at - datetime.now(schedule_timezone)).total_seconds()
-            )
-            await asyncio.sleep(delay_seconds)
+            await self._sleep_until(run_at, schedule_timezone)
 
             if not self._official_update_notification_enabled():
                 continue
@@ -633,7 +835,7 @@ class Poe2DBPlugin(Star):
             self._warn_official_update(
                 "通知", "没有可发送的群会话，请检查群通知名单和平台配置"
             )
-            return True
+            return False
 
         complete = True
         for destination in destinations:
@@ -663,8 +865,20 @@ class Poe2DBPlugin(Star):
 
     def _remember_group_session(self, event: AstrMessageEvent) -> None:
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        if group_umo_parts(umo):
+        if group_umo_parts(umo) and umo not in self._known_group_umos:
+            if len(self._known_group_umos) >= _MAX_KNOWN_GROUPS:
+                return
             self._known_group_umos.add(umo)
+            if not self._closing and (
+                self._known_groups_save_task is None
+                or self._known_groups_save_task.done()
+            ):
+                try:
+                    self._known_groups_save_task = asyncio.create_task(
+                        self._persist_known_group_umos()
+                    )
+                except RuntimeError:
+                    pass
 
     def _price_notification_enabled(self) -> bool:
         value = self.config.get("price_notification_enabled", False)
@@ -711,29 +925,79 @@ class Poe2DBPlugin(Star):
             return None
         return str(image_path) if image_path else None
 
+    def _enqueue_pending_price_request(self, umo: str, market: str) -> None:
+        now = time.monotonic()
+        # Prune expired requests first
+        expired = [
+            key
+            for key, (created_at, attempts) in self._pending_price_requests.items()
+            if now - created_at > _PENDING_PRICE_TTL_SECONDS
+            or attempts >= _PENDING_PRICE_MAX_ATTEMPTS
+        ]
+        for key in expired:
+            self._pending_price_requests.pop(key, None)
+        if len(self._pending_price_requests) >= _PENDING_PRICE_MAX_ITEMS:
+            oldest_key = min(
+                self._pending_price_requests,
+                key=lambda item: self._pending_price_requests[item][0],
+            )
+            self._pending_price_requests.pop(oldest_key, None)
+        self._pending_price_requests.setdefault((umo, market), (now, 0))
+
     async def _notify_pending_price_requests(self) -> None:
+        now = time.monotonic()
+        for key, (created_at, attempts) in list(self._pending_price_requests.items()):
+            if (
+                now - created_at > _PENDING_PRICE_TTL_SECONDS
+                or attempts >= _PENDING_PRICE_MAX_ATTEMPTS
+            ):
+                self._pending_price_requests.pop(key, None)
+
         ready = ready_price_requests(
-            self._pending_price_requests, set(self._price_images)
+            set(self._pending_price_requests), set(self._price_images)
         )
         labels = {"international": "国际服", "national": "国服"}
         for umo, market in ready:
             image_path = self._price_images.get(market)
-            if not image_path:
+            if not image_path or not Path(image_path).is_file():
+                self._price_images.pop(market, None)
                 continue
+            created_at, attempts = self._pending_price_requests.get(
+                (umo, market), (now, 0)
+            )
             try:
-                sent = await self.context.send_message(
-                    umo,
-                    MessageChain()
-                    .message(f"{labels[market]}物价采集完成，这是你刚才查询的价格表：")
-                    .file_image(image_path),
-                )
+                with self._price_image_store.pin(image_path):
+                    sent = await self.context.send_message(
+                        umo,
+                        MessageChain()
+                        .message(
+                            f"{labels[market]}物价采集完成，这是你刚才查询的价格表："
+                        )
+                        .file_image(image_path),
+                    )
                 if sent:
-                    self._pending_price_requests.discard((umo, market))
+                    self._pending_price_requests.pop((umo, market), None)
                 else:
+                    next_attempts = attempts + 1
+                    if next_attempts >= _PENDING_PRICE_MAX_ATTEMPTS:
+                        self._pending_price_requests.pop((umo, market), None)
+                    else:
+                        self._pending_price_requests[(umo, market)] = (
+                            created_at,
+                            next_attempts,
+                        )
                     self._warn_price_refresh(
                         "物价查询回告", f"未找到可发送到会话的平台：{umo}"
                     )
             except Exception as exc:
+                next_attempts = attempts + 1
+                if next_attempts >= _PENDING_PRICE_MAX_ATTEMPTS:
+                    self._pending_price_requests.pop((umo, market), None)
+                else:
+                    self._pending_price_requests[(umo, market)] = (
+                        created_at,
+                        next_attempts,
+                    )
                 self._warn_price_refresh(
                     "物价查询回告", f"发送到 {umo} 失败：{exc}"
                 )
@@ -750,29 +1014,35 @@ class Poe2DBPlugin(Star):
 
         international_image = self._price_images.get("international")
         national_image = self._price_images.get("national")
-        if not international_image or not national_image:
+        if (
+            not international_image
+            or not national_image
+            or not Path(international_image).is_file()
+            or not Path(national_image).is_file()
+        ):
             self._warn_price_refresh("物价通知", "两服价格图片尚未准备完成")
             return
 
-        for destination in destinations:
-            try:
-                message = (
-                    MessageChain()
-                    .message("《流放之路2》物价表已更新\n国际服：")
-                    .file_image(international_image)
-                    .message("\n国服：")
-                    .file_image(national_image)
-                    .message("\n\n查询物价：\n/poe2 国际服物价\n/poe2 国服物价")
-                )
-                sent = await self.context.send_message(destination, message)
-                if not sent:
-                    self._warn_price_refresh(
-                        "物价通知", f"未找到可发送到会话的平台：{destination}"
+        with self._price_image_store.pin(international_image, national_image):
+            for destination in destinations:
+                try:
+                    message = (
+                        MessageChain()
+                        .message("《流放之路2》物价表已更新\n国际服：")
+                        .file_image(international_image)
+                        .message("\n国服：")
+                        .file_image(national_image)
+                        .message("\n\n查询物价：\n/poe2 国际服物价\n/poe2 国服物价")
                     )
-            except Exception as exc:
-                self._warn_price_refresh(
-                    "物价通知", f"发送到 {destination} 失败：{exc}"
-                )
+                    sent = await self.context.send_message(destination, message)
+                    if not sent:
+                        self._warn_price_refresh(
+                            "物价通知", f"未找到可发送到会话的平台：{destination}"
+                        )
+                except Exception as exc:
+                    self._warn_price_refresh(
+                        "物价通知", f"发送到 {destination} 失败：{exc}"
+                    )
 
     @filter.command("poe2开服")
     async def poe2_launch_countdown(self, event: AstrMessageEvent):
@@ -861,9 +1131,7 @@ class Poe2DBPlugin(Star):
             yield result
 
     def _log_build_analysis_error(self, source: str, error: Exception) -> None:
-        plugin_logger = getattr(self, "logger", None)
-        if plugin_logger and hasattr(plugin_logger, "error"):
-            plugin_logger.error(f"{source}：{error}")
+        LOGGER.error("%s：%s", source, error)
 
     @filter.command("poe2search")
     async def poe2search(self, event: AstrMessageEvent):
@@ -892,8 +1160,8 @@ class Poe2DBPlugin(Star):
                     wiki_sources = await self.wiki.find_wiki(
                         wiki_names, max_sources=max_sources, max_chars=900
                     )
-                except WikiSourceError:
-                    pass
+                except Exception as exc:
+                    LOGGER.debug("PoE2Wiki 补充检索失败：%s", exc)
 
         sources = merge_search_sources(query, poe_sources, wiki_sources, max_sources)
         if (
@@ -928,9 +1196,7 @@ class Poe2DBPlugin(Star):
             yield event.plain_result(str(exc))
             return
         except Exception as exc:
-            plugin_logger = getattr(self, "logger", None)
-            if plugin_logger and hasattr(plugin_logger, "warning"):
-                plugin_logger.warning(f"传奇物价查询失败：{exc}")
+            LOGGER.warning("传奇物价查询失败：%s", exc)
             yield event.plain_result("传奇物价暂时无法读取，请稍后重试。")
             return
 
@@ -938,20 +1204,28 @@ class Poe2DBPlugin(Star):
             league_name = await self.economy.current_league_name()
         except Exception:
             league_name = ""
-        replies: list[str] = []
-        for item in items[:5]:
-            try:
-                market_link = (
-                    await self.client.find_unique_market_link(
-                        item.name,
-                        league_name,
-                        locale="us",
-                        include_traditional_name=not bool(item.traditional_name),
-                    )
-                    if league_name
-                    else None
+
+        top_items = items[:5]
+        if league_name:
+            async def _lookup_market(item):
+                return await self.client.find_unique_market_link(
+                    item.name,
+                    league_name,
+                    locale="us",
+                    include_traditional_name=not bool(item.traditional_name),
                 )
-            except Exception:
+
+            market_results = await asyncio.gather(
+                *(_lookup_market(item) for item in top_items),
+                return_exceptions=True,
+            )
+        else:
+            market_results = [None] * len(top_items)
+
+        replies: list[str] = []
+        for item, market_link in zip(top_items, market_results):
+            if isinstance(market_link, Exception):
+                LOGGER.debug("Poe2DB 市集链接查询失败 (%s): %s", item.name, market_link)
                 market_link = None
             replies.append(
                 format_unique_item_price_reply(
@@ -975,15 +1249,16 @@ class Poe2DBPlugin(Star):
             )
         else:
             yield event.plain_result(replies[0])
-        for item in items[:5]:
+        for item in top_items:
             if item.icon_url:
                 yield event.image_result(item.icon_url)
 
     async def _price_result(self, event: AstrMessageEvent, market: str):
         image_path = self._price_images.get(market)
-        if not image_path:
-            self._pending_price_requests.add(
-                (str(event.unified_msg_origin), market)
+        if not image_path or not Path(image_path).is_file():
+            self._price_images.pop(market, None)
+            self._enqueue_pending_price_request(
+                str(event.unified_msg_origin), market
             )
             labels = {"international": "国际服", "national": "国服"}
             return event.plain_result(
@@ -1013,8 +1288,8 @@ class Poe2DBPlugin(Star):
             if wiki_names:
                 try:
                     wiki_sources = await self.wiki.find_wiki(wiki_names)
-                except WikiSourceError:
-                    pass
+                except Exception as exc:
+                    LOGGER.debug("PoE2Wiki 补充检索失败：%s", exc)
 
         buckets: dict[str, list[Source]] = {
             "Poe2DB": poe_sources,
@@ -1034,7 +1309,9 @@ class Poe2DBPlugin(Star):
                 for term in terms
                 for locale in ("cn", "tw")
             )
-            if isinstance(poe_result, Poe2DBError) and isinstance(wiki_result, Exception):
+            if isinstance(poe_result, Exception) and (
+                isinstance(wiki_result, Exception) or not wiki_sources
+            ):
                 yield event.plain_result("资料站点暂时无法读取，请稍后重试。")
                 return
             yield event.plain_result(
@@ -1062,7 +1339,8 @@ class Poe2DBPlugin(Star):
                 prompt=f"玩家问题：{question}\n\n检索资料：\n{source_text}",
             )
             answer = (response.completion_text or "").strip()
-        except Exception:
+        except Exception as exc:
+            LOGGER.warning("聊天模型整理资料答案失败：%s", exc)
             answer = "当前聊天模型未能生成答案，请查看下方资料页。"
         if not answer:
             answer = "资料已找到，但当前聊天模型没有返回答案。"
@@ -1091,75 +1369,98 @@ class Poe2DBPlugin(Star):
     ):
         grouped = [(term, list(sources)) for term, sources in grouped_sources]
         choice_position = 0
-        choice_origin = event.unified_msg_origin
+        invalid_attempts = 0
+        choice_origin = str(event.unified_msg_origin)
         choice_sender = str(event.get_sender_id())
 
         @session_waiter(timeout=60)
         async def wait_for_choice(
             controller: SessionController, event2: AstrMessageEvent
         ):
-            nonlocal choice_position
+            nonlocal choice_position, invalid_attempts
             if (
-                event2.unified_msg_origin != choice_origin
+                str(event2.unified_msg_origin) != choice_origin
                 or str(event2.get_sender_id()) != choice_sender
             ):
-                controller.keep(timeout=60, reset_timeout=True)
+                controller.keep(timeout=60, reset_timeout=False)
                 return
 
             answer = event2.message_str.strip()
-            if answer.casefold() in {"0", "取消", "取消选择", "cancel", "退出"}:
+            if answer.startswith("/") or answer.startswith("／"):
                 controller.stop()
-                await event2.send(event2.plain_result("已取消词条选择。"))
                 return
 
-            group_index, query, candidates = ambiguities[choice_position]
-            if not re.fullmatch(r"\d{1,2}", answer):
-                await event2.send(
-                    event2.plain_result(
-                        f"请回复 1 到 {len(candidates)} 的编号，或回复“取消”。"
-                    )
-                )
-                controller.keep(timeout=60, reset_timeout=True)
-                return
-            selected_index = int(answer)
-            if not 1 <= selected_index <= len(candidates):
-                await event2.send(
-                    event2.plain_result(
-                        f"编号无效，请回复 1 到 {len(candidates)}，或回复“取消”。"
-                    )
-                )
-                controller.keep(timeout=60, reset_timeout=True)
-                return
+            try:
+                if answer.casefold() in {"0", "取消", "取消选择", "cancel", "退出"}:
+                    controller.stop()
+                    await event2.send(event2.plain_result("已取消词条选择。"))
+                    return
 
-            grouped[group_index] = (query, [candidates[selected_index - 1]])
-            choice_position += 1
-            if choice_position < len(ambiguities):
-                _, next_query, next_candidates = ambiguities[choice_position]
-                await event2.send(
-                    event2.plain_result(
-                        format_disambiguation_prompt(next_query, next_candidates)
+                group_index, query, candidates = ambiguities[choice_position]
+                if not re.fullmatch(r"\d{1,2}", answer):
+                    invalid_attempts += 1
+                    if invalid_attempts >= 3:
+                        controller.stop()
+                        await event2.send(
+                            event2.plain_result("多次输入无效，已退出词条选择。")
+                        )
+                        return
+                    await event2.send(
+                        event2.plain_result(
+                            f"请回复 1 到 {len(candidates)} 的编号，或回复“取消”。"
+                        )
                     )
-                )
-                controller.keep(timeout=60, reset_timeout=True)
-                return
+                    controller.keep(timeout=60, reset_timeout=False)
+                    return
+                selected_index = int(answer)
+                if not 1 <= selected_index <= len(candidates):
+                    invalid_attempts += 1
+                    if invalid_attempts >= 3:
+                        controller.stop()
+                        await event2.send(
+                            event2.plain_result("多次输入无效，已退出词条选择。")
+                        )
+                        return
+                    await event2.send(
+                        event2.plain_result(
+                            f"编号无效，请回复 1 到 {len(candidates)}，或回复“取消”。"
+                        )
+                    )
+                    controller.keep(timeout=60, reset_timeout=False)
+                    return
 
-            controller.stop()
-            selected_groups = [group_index for group_index, _, _ in ambiguities]
-            poe_sources = _flatten_term_sources(
-                grouped, min(max_sources, 2), priority_groups=selected_groups
-            )
-            async for result in self._answer_from_sources(
-                event2,
-                question,
-                terms,
-                provider_id,
-                max_sources,
-                poe_sources,
-                poe_result,
-                None,
-                selected_candidate=True,
-            ):
-                await event2.send(result)
+                invalid_attempts = 0
+                grouped[group_index] = (query, [candidates[selected_index - 1]])
+                choice_position += 1
+                if choice_position < len(ambiguities):
+                    _, next_query, next_candidates = ambiguities[choice_position]
+                    await event2.send(
+                        event2.plain_result(
+                            format_disambiguation_prompt(next_query, next_candidates)
+                        )
+                    )
+                    controller.keep(timeout=60, reset_timeout=True)
+                    return
+
+                controller.stop()
+                selected_groups = [group_index for group_index, _, _ in ambiguities]
+                poe_sources = _flatten_term_sources(
+                    grouped, max_sources, priority_groups=selected_groups
+                )
+                async for result in self._answer_from_sources(
+                    event2,
+                    question,
+                    terms,
+                    provider_id,
+                    max_sources,
+                    poe_sources,
+                    poe_result,
+                    None,
+                    selected_candidate=True,
+                ):
+                    await event2.send(result)
+            finally:
+                event2.stop_event()
 
         yield event.plain_result(
             format_disambiguation_prompt(ambiguities[0][1], ambiguities[0][2])
@@ -1192,26 +1493,10 @@ class Poe2DBPlugin(Star):
             yield event.plain_result("问题请控制在 300 字以内。")
             return
         if question in ("国际服物价", "國際服物價"):
-            if not self._price_images.get("international"):
-                self._pending_price_requests.add(
-                    (str(event.unified_msg_origin), "international")
-                )
-                yield event.plain_result(
-                    "国际服物价图片暂未准备好；后台每小时采集并生成图片，准备完成后会自动发送。"
-                )
-                return
             yield await self._price_result(event, "international")
             return
 
         if question in ("国服物价", "國服物價"):
-            if not self._price_images.get("national"):
-                self._pending_price_requests.add(
-                    (str(event.unified_msg_origin), "national")
-                )
-                yield event.plain_result(
-                    "国服物价图片暂未准备好；后台每小时采集并生成图片，准备完成后会自动发送。"
-                )
-                return
             yield await self._price_result(event, "national")
             return
 
@@ -1219,7 +1504,8 @@ class Poe2DBPlugin(Star):
             provider_id = await self.context.get_current_chat_provider_id(
                 event.unified_msg_origin
             )
-        except Exception:
+        except Exception as exc:
+            LOGGER.debug("获取当前会话聊天模型失败：%s", exc)
             yield event.plain_result("请先在 AstrBot 中为当前会话配置可用的聊天模型。")
             return
 
@@ -1237,7 +1523,8 @@ class Poe2DBPlugin(Star):
             terms, names = parse_multilingual_terms(
                 query_response.completion_text or "", question
             )
-        except Exception:
+        except Exception as exc:
+            LOGGER.debug("提取多语言检索词失败，回退原文：%s", exc)
             terms, names = parse_multilingual_terms("", question)
         max_sources = _bounded_int(self.config.get("max_sources"), 5, 1, 8)
         poe_result, wiki_result = await asyncio.gather(
@@ -1264,7 +1551,7 @@ class Poe2DBPlugin(Star):
                 yield result
             return
 
-        poe_sources = _flatten_term_sources(grouped_sources, min(max_sources, 2))
+        poe_sources = _flatten_term_sources(grouped_sources, max_sources)
         async for result in self._answer_from_sources(
             event,
             question,

@@ -3,32 +3,93 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>物价采集</title>
+    <title>流放之路 2 物价与公告面板</title>
     <link rel="stylesheet" href="./style.css" />
     <script type="module" src="./app.js"></script>
   </head>
   <body>
     <main class="panel">
-      <h1>流放之路 2 物价采集</h1>
-      <p class="intro">
-        手动刷新国际服和国服价格，并重新生成两张物价图片。采集完成后，聊天中的物价命令会直接使用新图片。
-      </p>
+      <header class="panel-header">
+        <div>
+          <h1>流放之路 2 物价采集</h1>
+          <p class="intro">
+            手动刷新国际服和国服价格，并重新生成两张物价图片。采集完成后，聊天中的物价命令会直接使用新图片。
+          </p>
+        </div>
+        <span id="state-badge" class="badge" data-state="idle">读取中</span>
+      </header>
 
-      <button id="refresh" type="button">立即采集</button>
+      <div class="actions">
+        <button id="refresh" type="button" disabled>立即采集</button>
+        <button id="reload-status" type="button" class="secondary">刷新状态</button>
+      </div>
       <p id="status" class="status" role="status" aria-live="polite">
         正在读取采集状态……
       </p>
+      <p id="timing-meta" class="meta-line" hidden></p>
 
       <section class="tables" aria-label="最近生成的物价图片">
         <article class="table-card">
-          <h2>国际服</h2>
+          <div class="card-head">
+            <h2>国际服</h2>
+            <span id="international-badge" class="pill">未就绪</span>
+          </div>
+          <p id="international-league" class="card-sub" hidden></p>
           <p id="international-time">尚无已生成图片</p>
+          <button
+            id="preview-international"
+            type="button"
+            class="secondary compact"
+            data-preview="international"
+            disabled
+          >
+            预览物价图
+          </button>
         </article>
         <article class="table-card">
-          <h2>国服</h2>
+          <div class="card-head">
+            <h2>国服</h2>
+            <span id="national-badge" class="pill">未就绪</span>
+          </div>
+          <p id="national-league" class="card-sub" hidden></p>
           <p id="national-time">尚无已生成图片</p>
+          <button
+            id="preview-national"
+            type="button"
+            class="secondary compact"
+            data-preview="national"
+            disabled
+          >
+            预览物价图
+          </button>
         </article>
       </section>
+
+      <section id="preview-section" class="preview-card" hidden aria-label="物价图片预览">
+        <div class="card-head">
+          <h2 id="preview-title">物价图片预览</h2>
+          <button id="preview-close" type="button" class="secondary compact">收起预览</button>
+        </div>
+        <p id="preview-meta" class="card-sub"></p>
+        <div id="preview-body" class="preview-body">
+          <img id="preview-image" alt="PoE2 物价表预览" hidden />
+          <p id="preview-placeholder" class="muted-text"></p>
+        </div>
+      </section>
+
+      <section class="info-card" aria-label="通知与定时状态">
+        <h2>通知与定时任务</h2>
+        <div id="notify-pills" class="pill-row"></div>
+        <p id="notify-detail" class="card-sub">正在读取配置……</p>
+      </section>
+
+      <section class="info-card" aria-label="最近 GGG 官方公告">
+        <h2>最近 GGG 官方公告 / Patch Notes</h2>
+        <ul id="official-list" class="official-list">
+          <li class="muted-text">尚无已记录的官方公告（启用官方公告通知后会自动拉取）。</li>
+        </ul>
+      </section>
+
       <p class="footnote">
         自动采集仍按每小时整点运行；此按钮会立即采集一次。手动采集不会提前触发群通知。
       </p>
