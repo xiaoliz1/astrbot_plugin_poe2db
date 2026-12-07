@@ -26,9 +26,13 @@ from astrbot.core.utils.session_waiter import (
     session_waiter,
 )
 try:
-    from astrbot.api.web import json_response as _web_json_response
+    from astrbot.api.web import (
+        json_response as _web_json_response,
+        request as _web_request,
+    )
 except ImportError:
     _web_json_response = None
+    _web_request = None
 from quart import jsonify, request as quart_request
 
 LOGGER = astrbot_logger or logging.getLogger(__name__)
@@ -41,13 +45,26 @@ _COMMANDS_CHEATSHEET_PATH = (
 )
 
 
-def _json_api_response(payload: dict[str, object], status: int = 200):
+def _json_api_response(payload: dict[str, object], status_code: int = 200):
     if _web_json_response is not None:
-        return _web_json_response(payload, status=status)
+        if status_code == 200:
+            return _web_json_response(payload)
+        return _web_json_response(payload, status_code=status_code)
     response = jsonify(payload)
-    if status != 200:
-        return response, status
+    if status_code != 200:
+        return response, status_code
     return response
+
+
+def _web_query_param(name: str, default: str = "") -> str:
+    if _web_request is not None:
+        query = getattr(_web_request, "query", None)
+        if query is not None and hasattr(query, "get"):
+            return str(query.get(name, default) or default)
+    args = getattr(quart_request, "args", None)
+    if args is not None and hasattr(args, "get"):
+        return str(args.get(name, default) or default)
+    return default
 
 from .build_analysis import BuildAnalysisService
 from .builds import (
@@ -205,7 +222,7 @@ class _SenderSessionFilter(SessionFilter):
     "astrbot_plugin_poe2db",
     "xiaoliz1",
     "流放之路2资料问答",
-    "1.22.20",
+    "1.22.21",
     "https://github.com/xiaoliz1/astrbot_plugin_poe2db",
 )
 class Poe2DBPlugin(Star):
@@ -421,73 +438,91 @@ class Poe2DBPlugin(Star):
         }
 
     async def _price_dashboard_status_api(self):
-        return _json_api_response(self._price_dashboard_status())
+        try:
+            return _json_api_response(self._price_dashboard_status())
+        except Exception as exc:
+            LOGGER.exception("读取物价面板状态失败")
+            return _json_api_response(
+                {"state": "failed", "message": f"读取采集状态失败：{exc}"},
+                status_code=500,
+            )
 
     async def _price_dashboard_preview_api(self):
-        market = str(quart_request.args.get("market", "international") or "").strip().lower()
-        if market not in {"international", "national"}:
-            return _json_api_response({"ok": False, "error": "无效的区服参数"}, status=400)
-        image_path = self._price_images.get(market)
-        if not image_path or not Path(image_path).is_file():
+        try:
+            market = _web_query_param("market", "international").strip().lower()
+            if market not in {"international", "national"}:
+                return _json_api_response(
+                    {"ok": False, "error": "无效的区服参数"}, status_code=400
+                )
+            image_path = self._price_images.get(market)
+            if not image_path or not Path(image_path).is_file():
+                return _json_api_response(
+                    {
+                        "ok": False,
+                        "market": market,
+                        "ready": False,
+                        "error": "该区服尚无已生成的物价图片",
+                    },
+                    status_code=404,
+                )
+
+            def _read_data_url(path_str: str) -> str:
+                path = Path(path_str)
+                with self._price_image_store.pin(path):
+                    raw = path.read_bytes()
+                ext = path.suffix.lower().lstrip(".")
+                mime = (
+                    "image/jpeg" if ext in {"jpg", "jpeg"} else f"image/{ext or 'png'}"
+                )
+                encoded = base64.b64encode(raw).decode("ascii")
+                return f"data:{mime};base64,{encoded}"
+
+            data_url = await asyncio.to_thread(_read_data_url, image_path)
             return _json_api_response(
                 {
-                    "ok": False,
+                    "ok": True,
                     "market": market,
-                    "ready": False,
-                    "error": "该区服尚无已生成的物价图片",
-                },
-                status=404,
+                    "ready": True,
+                    "updated_at": self._price_image_updated_at.get(market),
+                    "data_url": data_url,
+                }
             )
-
-        def _read_data_url(path_str: str) -> str:
-            path = Path(path_str)
-            with self._price_image_store.pin(path):
-                raw = path.read_bytes()
-            ext = path.suffix.lower().lstrip(".")
-            mime = "image/jpeg" if ext in {"jpg", "jpeg"} else f"image/{ext or 'png'}"
-            encoded = base64.b64encode(raw).decode("ascii")
-            return f"data:{mime};base64,{encoded}"
-
-        try:
-            data_url = await asyncio.to_thread(_read_data_url, image_path)
-        except OSError as exc:
-            LOGGER.warning("读取物价预览图片失败 (%s): %s", market, exc)
+        except Exception as exc:
+            LOGGER.exception("读取物价预览图片失败")
             return _json_api_response(
-                {"ok": False, "market": market, "error": "读取图片失败，请稍后重试"},
-                status=500,
+                {"ok": False, "error": f"读取图片失败：{exc}"},
+                status_code=500,
             )
-        return _json_api_response(
-            {
-                "ok": True,
-                "market": market,
-                "ready": True,
-                "updated_at": self._price_image_updated_at.get(market),
-                "data_url": data_url,
-            }
-        )
 
     async def _start_manual_price_refresh_api(self):
-        if self._closing:
-            return _json_api_response(
-                {
-                    **self._price_dashboard_status(),
-                    "state": "cancelled",
-                    "message": "插件正在卸载或重载，无法启动新的采集任务。",
-                },
-                status=503,
-            )
-        task = self._manual_price_refresh_task
-        if (task is not None and not task.done()) or self._price_refresh_lock.locked():
-            return _json_api_response(self._price_dashboard_status())
+        try:
+            if self._closing:
+                return _json_api_response(
+                    {
+                        **self._price_dashboard_status(),
+                        "state": "cancelled",
+                        "message": "插件正在卸载或重载，无法启动新的采集任务。",
+                    },
+                    status_code=503,
+                )
+            task = self._manual_price_refresh_task
+            if (task is not None and not task.done()) or self._price_refresh_lock.locked():
+                return _json_api_response(self._price_dashboard_status())
 
-        self._manual_price_refresh_state = "running"
-        self._manual_price_refresh_message = "正在采集国际服和国服价格并生成图片……"
-        self._manual_price_refresh_started_at = self._price_local_timestamp()
-        self._manual_price_refresh_completed_at = None
-        self._manual_price_refresh_task = asyncio.create_task(
-            self._run_manual_price_refresh()
-        )
-        return _json_api_response(self._price_dashboard_status())
+            self._manual_price_refresh_state = "running"
+            self._manual_price_refresh_message = "正在采集国际服和国服价格并生成图片……"
+            self._manual_price_refresh_started_at = self._price_local_timestamp()
+            self._manual_price_refresh_completed_at = None
+            self._manual_price_refresh_task = asyncio.create_task(
+                self._run_manual_price_refresh()
+            )
+            return _json_api_response(self._price_dashboard_status())
+        except Exception as exc:
+            LOGGER.exception("启动手动物价采集失败")
+            return _json_api_response(
+                {"state": "failed", "message": f"启动手动采集失败：{exc}"},
+                status_code=500,
+            )
 
     async def _run_manual_price_refresh(self) -> None:
         try:

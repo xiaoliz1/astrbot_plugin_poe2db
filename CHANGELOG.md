@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.22.21 - 2026-12-07
+
+### 修复
+
+- 修复物价面板 Web API 调用 `astrbot.api.web.json_response` 误传 `status` 参数（应为 `status_code`）导致 `price/status` 返回 500 `Internal server error` 的问题。
+- 修复 `/price/preview` 优先通过 `astrbot.api.web.request.query` 读取查询参数，并为面板三个接口补充异常兜底与日志记录。
+
 ## v1.22.20 - 2026-12-07
 
 ### 新增
