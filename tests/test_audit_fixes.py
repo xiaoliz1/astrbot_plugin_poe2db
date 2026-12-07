@@ -393,6 +393,12 @@ Heavy Belt</Item>
         for key in ("poe2_launch_date", "poe2_launch_time", "poe2_launch_source_url"):
             self.assertEqual(schema[key]["type"], "string")
 
+    def test_commands_cheatsheet_asset_is_valid_png(self):
+        asset = Path(__file__).resolve().parents[1] / "assets" / "commands_cheatsheet.png"
+        self.assertTrue(asset.is_file())
+        header = asset.read_bytes()[:8]
+        self.assertEqual(header, b"\x89PNG\r\n\x1a\n")
+
     def test_official_update_store_empty_baseline_and_cross_category_dedup(self):
         # Allow testing OfficialUpdateStore even when bs4 is absent in local Python
         fake_bs4 = ModuleType("bs4")

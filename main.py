@@ -36,6 +36,9 @@ _PENDING_PRICE_TTL_SECONDS = 24 * 60 * 60
 _PENDING_PRICE_MAX_ATTEMPTS = 3
 _PENDING_PRICE_MAX_ITEMS = 500
 _MAX_KNOWN_GROUPS = 2000
+_COMMANDS_CHEATSHEET_PATH = (
+    Path(__file__).resolve().parent / "assets" / "commands_cheatsheet.png"
+)
 
 
 def _json_api_response(payload: dict[str, object], status: int = 200):
@@ -202,7 +205,7 @@ class _SenderSessionFilter(SessionFilter):
     "astrbot_plugin_poe2db",
     "xiaoliz1",
     "流放之路2资料问答",
-    "1.22.19",
+    "1.22.20",
     "https://github.com/xiaoliz1/astrbot_plugin_poe2db",
 )
 class Poe2DBPlugin(Star):
@@ -1475,7 +1478,10 @@ class Poe2DBPlugin(Star):
         """查询游戏资料或物价。用法：/poe2 问题、/poe2 国际服物价、/poe2 国服物价。"""
         self._remember_group_session(event)
         question = _question_from_message(event.message_str)
-        if not question:
+        if not question or question.casefold() in {"help", "帮助", "指令", "菜单", "命令"}:
+            if _COMMANDS_CHEATSHEET_PATH.is_file():
+                yield event.image_result(str(_COMMANDS_CHEATSHEET_PATH))
+                return
             yield event.plain_result(
                 "《流放之路 2》命令：\n"
                 "/poe2 问题\n"
