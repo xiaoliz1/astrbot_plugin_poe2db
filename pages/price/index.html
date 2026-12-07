@@ -79,14 +79,43 @@
 
       <section class="info-card" aria-label="通知与定时状态">
         <h2>通知与定时任务</h2>
-        <div id="notify-pills" class="pill-row"></div>
+        <div class="switch-grid">
+          <label class="switch-row switch-row-featured" for="toggle-official">
+            <div class="switch-text">
+              <span class="switch-title">官方公告 / Patch 提醒</span>
+              <span class="switch-desc">定时检测 GGG 官方新公告并推送到配置群</span>
+            </div>
+            <input id="toggle-official" type="checkbox" class="toggle-input" data-setting="official_enabled" />
+            <span class="toggle-track" aria-hidden="true"></span>
+          </label>
+          <label class="switch-row" for="toggle-price">
+            <div class="switch-text">
+              <span class="switch-title">物价图定时通知</span>
+              <span class="switch-desc">按每日时段向配置群发送两服物价图</span>
+            </div>
+            <input id="toggle-price" type="checkbox" class="toggle-input" data-setting="price_enabled" />
+            <span class="toggle-track" aria-hidden="true"></span>
+          </label>
+          <label class="switch-row" for="toggle-launch">
+            <div class="switch-text">
+              <span class="switch-title">开服倒计时提醒</span>
+              <span class="switch-desc">官方公布开服时间到达时提醒一次</span>
+            </div>
+            <input id="toggle-launch" type="checkbox" class="toggle-input" data-setting="launch_enabled" />
+            <span class="toggle-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <p id="settings-feedback" class="settings-feedback" role="status" aria-live="polite" hidden></p>
         <p id="notify-detail" class="card-sub">正在读取配置……</p>
       </section>
 
       <section class="info-card" aria-label="最近 GGG 官方公告">
-        <h2>最近 GGG 官方公告 / Patch Notes</h2>
+        <div class="card-head">
+          <h2>最近 GGG 官方公告 / Patch Notes</h2>
+          <button id="check-official" type="button" class="secondary compact">立即拉取公告</button>
+        </div>
         <ul id="official-list" class="official-list">
-          <li class="muted-text">尚无已记录的官方公告（启用官方公告通知后会自动拉取）。</li>
+          <li class="muted-text">尚无已记录的官方公告（开启开关或点击“立即拉取公告”即可获取）。</li>
         </ul>
       </section>
 

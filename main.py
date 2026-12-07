@@ -66,6 +66,19 @@ def _web_query_param(name: str, default: str = "") -> str:
         return str(args.get(name, default) or default)
     return default
 
+
+async def _web_json_body() -> dict[str, object]:
+    if _web_request is not None:
+        json_fn = getattr(_web_request, "json", None)
+        if callable(json_fn):
+            data = await json_fn({})
+            return data if isinstance(data, dict) else {}
+    get_json = getattr(quart_request, "get_json", None)
+    if callable(get_json):
+        data = await get_json(silent=True)
+        return data if isinstance(data, dict) else {}
+    return {}
+
 from .build_analysis import BuildAnalysisService
 from .builds import (
     PoeNinjaBuildsResolver,
@@ -168,6 +181,12 @@ def _unique_price_query_from_message(message: str) -> str:
     return text[match.end() :].strip() if match else text
 
 
+def _official_notice_arg_from_message(message: str) -> str:
+    text = message.strip()
+    match = re.match(r"(?i)^\s*\S*?poe2公告(?:\s+|$)", text)
+    return text[match.end() :].strip() if match else text
+
+
 def _first_source_image(sources: list[Source]) -> str | None:
     return next(
         (
@@ -222,7 +241,7 @@ class _SenderSessionFilter(SessionFilter):
     "astrbot_plugin_poe2db",
     "xiaoliz1",
     "流放之路2资料问答",
-    "1.22.21",
+    "1.22.22",
     "https://github.com/xiaoliz1/astrbot_plugin_poe2db",
 )
 class Poe2DBPlugin(Star):
@@ -266,6 +285,7 @@ class Poe2DBPlugin(Star):
         self._known_group_umos: set[str] = self._load_known_group_umos()
         self._known_groups_save_task: asyncio.Task[None] | None = None
         self._price_refresh_lock = asyncio.Lock()
+        self._official_update_wakeup = asyncio.Event()
         self._closing = False
         self._last_price_refresh_complete = False
         self._last_auto_refresh_at: str | None = None
@@ -291,6 +311,18 @@ class Poe2DBPlugin(Star):
             self._price_dashboard_preview_api,
             ["GET"],
             "预览已生成的 PoE2 物价图片",
+        )
+        context.register_web_api(
+            "/astrbot_plugin_poe2db/price/settings",
+            self._update_notification_settings_api,
+            ["POST"],
+            "更新 PoE2 通知开关配置",
+        )
+        context.register_web_api(
+            "/astrbot_plugin_poe2db/price/check-official",
+            self._check_official_updates_api,
+            ["POST"],
+            "手动检查 GGG 官方公告",
         )
         self._price_refresh_task = asyncio.create_task(self._price_refresh_loop())
         self._official_update_task = asyncio.create_task(
@@ -521,6 +553,78 @@ class Poe2DBPlugin(Star):
             LOGGER.exception("启动手动物价采集失败")
             return _json_api_response(
                 {"state": "failed", "message": f"启动手动采集失败：{exc}"},
+                status_code=500,
+            )
+
+    def _set_bool_config(self, key: str, enabled: bool) -> None:
+        self.config[key] = bool(enabled)
+        save_fn = getattr(self.config, "save_config", None)
+        if callable(save_fn):
+            try:
+                save_fn()
+            except Exception as exc:
+                LOGGER.warning("保存插件配置 %s 失败：%s", key, exc)
+        if key == "official_update_notification_enabled" and enabled:
+            self._official_update_wakeup.set()
+
+    async def _update_notification_settings_api(self):
+        try:
+            body = await _web_json_body()
+            mapping = {
+                "official_enabled": "official_update_notification_enabled",
+                "price_enabled": "price_notification_enabled",
+                "launch_enabled": "poe2_launch_reminder_enabled",
+            }
+            updated: list[str] = []
+            for field, config_key in mapping.items():
+                if field in body:
+                    raw = body[field]
+                    enabled = (
+                        raw.strip().casefold() in {"1", "true", "yes", "on", "是"}
+                        if isinstance(raw, str)
+                        else bool(raw)
+                    )
+                    self._set_bool_config(config_key, enabled)
+                    updated.append(field)
+            if not updated:
+                return _json_api_response(
+                    {"ok": False, "error": "未提供可更新的通知开关字段"},
+                    status_code=400,
+                )
+            return _json_api_response(
+                {"ok": True, "updated": updated, **self._price_dashboard_status()}
+            )
+        except Exception as exc:
+            LOGGER.exception("更新通知开关配置失败")
+            return _json_api_response(
+                {"ok": False, "error": f"保存开关失败：{exc}"},
+                status_code=500,
+            )
+
+    async def _check_official_updates_api(self):
+        try:
+            updates = await asyncio.to_thread(
+                fetch_official_updates, self._http_timeout_seconds
+            )
+            discovered = self._official_update_store.observe(updates)
+            notified = False
+            if self._official_update_notification_enabled() and (
+                discovered or self._official_update_store.pending_updates()
+            ):
+                notified = await self._send_scheduled_official_updates()
+            return _json_api_response(
+                {
+                    "ok": True,
+                    "fetched_count": len(updates),
+                    "new_count": len(discovered),
+                    "notified": notified,
+                    **self._price_dashboard_status(),
+                }
+            )
+        except Exception as exc:
+            LOGGER.warning("手动检查 GGG 官方公告失败：%s", exc)
+            return _json_api_response(
+                {"ok": False, "error": f"拉取官方公告失败：{exc}"},
                 status_code=500,
             )
 
@@ -809,7 +913,13 @@ class Poe2DBPlugin(Star):
 
         while True:
             if not self._official_update_notification_enabled():
-                await asyncio.sleep(60)
+                self._official_update_wakeup.clear()
+                try:
+                    await asyncio.wait_for(
+                        self._official_update_wakeup.wait(), timeout=60
+                    )
+                except asyncio.TimeoutError:
+                    pass
                 continue
 
             offset_hours = normalize_utc_offset_hours(
@@ -1092,6 +1202,41 @@ class Poe2DBPlugin(Star):
             yield event.plain_result(f"开服倒计时配置无效：{exc}")
             return
         yield event.plain_result(format_launch_countdown(schedule))
+
+    @filter.command("poe2公告")
+    async def poe2_official_notice(self, event: AstrMessageEvent):
+        """查看或开关 GGG 官方公告自动提醒。用法：/poe2公告 [开|关|状态]。"""
+        self._remember_group_session(event)
+        arg = _official_notice_arg_from_message(event.message_str).casefold()
+        if arg in {"开", "开启", "打开", "on", "enable", "true", "1"}:
+            if not event.is_admin():
+                yield event.plain_result("仅机器人管理员可修改官方公告提醒开关。")
+                return
+            self._set_bool_config("official_update_notification_enabled", True)
+            yield event.plain_result(
+                "已开启 GGG 官方公告 / Patch Notes 自动提醒（已保存并立即生效，沿用当前群通知名单与时段）。"
+            )
+            return
+        if arg in {"关", "关闭", "停用", "off", "disable", "false", "0"}:
+            if not event.is_admin():
+                yield event.plain_result("仅机器人管理员可修改官方公告提醒开关。")
+                return
+            self._set_bool_config("official_update_notification_enabled", False)
+            yield event.plain_result("已关闭 GGG 官方公告 / Patch Notes 自动提醒。")
+            return
+
+        enabled = self._official_update_notification_enabled()
+        destinations = self._price_notification_destinations()
+        lines = [
+            f"GGG 官方公告提醒：{'已开启' if enabled else '已关闭'}",
+            f"当前生效群数：{len(destinations)}（管理员可发送 /poe2公告 开 或 /poe2公告 关 切换）",
+        ]
+        recent = self._official_update_store.recent_updates[:3]
+        if recent:
+            lines.append("\n最近记录的官方公告：")
+            for item in recent:
+                lines.append(f"- {item.title}\n  {item.url}")
+        yield event.plain_result("\n".join(lines))
 
     @filter.command("poe2bd")
     async def poe2bd(self, event: AstrMessageEvent):

@@ -11,6 +11,14 @@ const previewMeta = document.getElementById("preview-meta");
 const previewImage = document.getElementById("preview-image");
 const previewPlaceholder = document.getElementById("preview-placeholder");
 const previewClose = document.getElementById("preview-close");
+const settingsFeedback = document.getElementById("settings-feedback");
+const checkOfficialButton = document.getElementById("check-official");
+
+const SETTING_LABELS = {
+  official_enabled: "官方公告提醒",
+  price_enabled: "物价定时通知",
+  launch_enabled: "开服提醒",
+};
 
 const STATE_LABELS = {
   idle: "空闲",
@@ -67,27 +75,24 @@ function updateMarketCard(market, info) {
 }
 
 function renderNotifications(notifications) {
-  const pillsContainer = document.getElementById("notify-pills");
   const detailNode = document.getElementById("notify-detail");
-  if (!pillsContainer || !detailNode) return;
+  if (!detailNode) return;
 
-  pillsContainer.replaceChildren();
   if (!notifications) {
     detailNode.textContent = "暂无通知配置状态。";
     return;
   }
 
-  const switches = [
-    ["物价通知", notifications.price_enabled],
-    ["官方公告", notifications.official_enabled],
-    ["开服提醒", notifications.launch_enabled],
-  ];
-  for (const [label, enabled] of switches) {
-    const span = document.createElement("span");
-    span.className = "pill";
-    span.dataset.active = enabled ? "true" : "false";
-    span.textContent = `${label}：${enabled ? "已开启" : "已关闭"}`;
-    pillsContainer.appendChild(span);
+  const toggleMap = {
+    "toggle-official": Boolean(notifications.official_enabled),
+    "toggle-price": Boolean(notifications.price_enabled),
+    "toggle-launch": Boolean(notifications.launch_enabled),
+  };
+  for (const [id, checked] of Object.entries(toggleMap)) {
+    const input = document.getElementById(id);
+    if (input && !input.dataset.saving) {
+      input.checked = checked;
+    }
   }
 
   const modeLabel = notifications.mode === "blacklist" ? "黑名单" : "白名单";
@@ -99,6 +104,13 @@ function renderNotifications(notifications) {
   detailNode.textContent =
     `模式：${modeLabel} · 生效群数：${notifications.target_count ?? 0} · ` +
     `已识别群数：${notifications.known_group_count ?? 0} · 通知时段：${slots}（${offsetText}）`;
+}
+
+function showSettingsFeedback(message, isError = false) {
+  if (!settingsFeedback) return;
+  settingsFeedback.textContent = message;
+  settingsFeedback.dataset.state = isError ? "failed" : "success";
+  settingsFeedback.hidden = false;
 }
 
 function renderOfficialUpdates(items) {
@@ -301,6 +313,57 @@ previewClose?.addEventListener("click", () => {
   activePreviewMarket = null;
   previewSection.hidden = true;
   previewImage.removeAttribute("src");
+});
+
+for (const toggle of document.querySelectorAll("[data-setting]")) {
+  toggle.addEventListener("change", async () => {
+    if (!bridge) return;
+    const key = toggle.getAttribute("data-setting");
+    const nextValue = Boolean(toggle.checked);
+    const label = SETTING_LABELS[key] || "通知开关";
+    toggle.disabled = true;
+    toggle.dataset.saving = "1";
+    try {
+      const data = await bridge.apiPost("price/settings", { [key]: nextValue });
+      delete toggle.dataset.saving;
+      showStatus(data);
+      showSettingsFeedback(`${label}已${nextValue ? "开启" : "关闭"}并立即生效。`, false);
+    } catch (error) {
+      delete toggle.dataset.saving;
+      toggle.checked = !nextValue;
+      showSettingsFeedback(
+        `保存${label}失败：${error?.message || "请检查 AstrBot 插件日志。"}`,
+        true
+      );
+    } finally {
+      toggle.disabled = false;
+    }
+  });
+}
+
+checkOfficialButton?.addEventListener("click", async () => {
+  if (!bridge) return;
+  checkOfficialButton.disabled = true;
+  const originalText = checkOfficialButton.textContent;
+  checkOfficialButton.textContent = "拉取中……";
+  try {
+    const data = await bridge.apiPost("price/check-official", {});
+    showStatus(data);
+    const fetched = data?.fetched_count ?? 0;
+    const newly = data?.new_count ?? 0;
+    showSettingsFeedback(
+      `已拉取 ${fetched} 条 GGG 官方公告${newly > 0 ? `（新增 ${newly} 条）` : ""}。`,
+      false
+    );
+  } catch (error) {
+    showSettingsFeedback(
+      `拉取官方公告失败：${error?.message || "请稍后重试。"}`,
+      true
+    );
+  } finally {
+    checkOfficialButton.textContent = originalText;
+    checkOfficialButton.disabled = false;
+  }
 });
 
 try {
